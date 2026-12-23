@@ -25,8 +25,8 @@ dialog is open, and leaves no record of who waits for whom. With `relayd`:
 - Agents can write to the orchestrator and to each other.
 - Shared resources (a branch, a test stand) have locks with a queue and a lease.
 - `relay log` restores the history of an epic after a crash or a context reset.
-- The user gets a desktop notification when an orchestrator goes missing or a blocking question waits
-  for too long.
+- The user gets a desktop notification when a participant with unread messages goes missing (it died or
+  forgot to `wait`) or a blocking question waits for too long.
 
 It does not start or stop agents, and it works on one host for one user.
 

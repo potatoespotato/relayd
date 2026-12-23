@@ -297,7 +297,7 @@ fn a10_train_result_reaches_the_orchestrator_of_the_epic() {
 }
 
 #[test]
-fn a11_missing_orchestrator_is_reported_once_per_absence() {
+fn a11_missing_participant_is_reported_once_per_absence() {
     let w = World::epic_x();
     let open = w.send(A1, "report", "открыт", &[]);
     assert_eq!(w.next_id(ORCH), open);
@@ -321,7 +321,11 @@ fn a11_missing_orchestrator_is_reported_once_per_absence() {
         "вернулся",
     ]);
     w.pass(MIN * 31);
-    assert_eq!(w.notices(), [first, first], "новое отсутствие — новое");
+    // A1 всё это время молчал, а теперь у него лежит ответ.
+    let agent = format!("{A1} отсутствует | входящих: 1, из них blocking: 0; молчит 3h02m");
+    let mut notices = w.notices();
+    notices.sort();
+    assert_eq!(notices, [&agent, first, first], "новое отсутствие — новое");
 }
 
 #[test]
@@ -348,6 +352,11 @@ fn a13_silent_agent_shows_up_as_stale() {
     let note = w.send(ORCH, "notice", "учти", &["--to", A1]);
     assert_eq!(w.next(ORCH)["stale"], serde_json::json!([]));
     w.pass(MIN * 31);
+    // A2 и оркестратор тоже молчат, но входящих у них нет.
+    let notice = format!("{A1} отсутствует | входящих: 1, из них blocking: 0; молчит 31m");
+    assert_eq!(w.notices(), [notice.as_str()]);
+    w.pass(MIN);
+    assert_eq!(w.notices(), [notice.as_str()], "одно на отсутствие");
     let who = w.json(&["who"]);
     let agent = who.as_array().unwrap().iter().find(|p| p["addr"] == A1);
     let last_seen = &agent.unwrap()["last_seen"];

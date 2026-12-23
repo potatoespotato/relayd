@@ -19,7 +19,7 @@ impl Store {
         let tx = self.conn.transaction()?;
         locks::expire(&tx, env)?;
         mark_absent(&tx, env)?;
-        let mut notices = missing_orchestrators(&tx, env)?;
+        let mut notices = missing_recipients(&tx, env)?;
         notices.extend(overdue_answers(&tx, env)?);
         tx.execute(
             "DELETE FROM events WHERE created_at < ?1 AND NOT EXISTS (
@@ -59,14 +59,15 @@ fn mark_absent(tx: &Transaction<'_>, env: &Env<'_>) -> Result<()> {
     Ok(())
 }
 
-fn missing_orchestrators(tx: &Transaction<'_>, env: &Env<'_>) -> Result<Vec<Notice>> {
+/// Участник пропал, а входящие ждут: умер или забыл `wait`. Разбудить его может только пользователь.
+fn missing_recipients(tx: &Transaction<'_>, env: &Env<'_>) -> Result<Vec<Notice>> {
     let missing: Vec<(String, i64, i64, i64)> = tx
         .prepare_cached(
             "SELECT p.addr, p.last_seen, count(*), sum(e.blocking)
              FROM participants p
              JOIN deliveries d ON d.recipient = p.addr AND d.state = 'new'
              JOIN events e ON e.id = d.event_id
-             WHERE p.role = 'orch' AND p.absent_since IS NOT NULL AND p.absence_notified = 0
+             WHERE p.state = 'joined' AND p.absent_since IS NOT NULL AND p.absence_notified = 0
              GROUP BY p.addr",
         )?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
