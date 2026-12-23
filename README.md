@@ -13,16 +13,19 @@ cargo test --workspace
 ## Run the daemon
 
 ```sh
-relayd                     # socket $XDG_RUNTIME_DIR/relayd/relay.sock, db ~/.local/state/relayd/relay.db
+relay who                  # any relay command starts relayd if it is not running
+relayd                     # or by hand: socket $XDG_RUNTIME_DIR/relayd/relay.sock, db ~/.local/state/relayd/relay.db
 relayd --help              # thresholds, paths, notification command
 ```
 
-The daemon needs the user's session D-Bus for `notify-send`; run it as a `systemd --user`
-service. `relay` does not start it. Set `RELAY_SOCKET` for both to use another socket.
+`relay` looks for `relayd` next to its own binary, then in `PATH`; the log is
+`~/.local/state/relayd/relayd.log`. Only one daemon can use a database. `notify-send` needs the
+user's session D-Bus: a daemon started from an agent's shell inherits it from there, a
+`systemd --user` service always has it. Set `RELAY_SOCKET` for both to use another socket.
 
 `relay join` and `relay channel open` find the board through `kanban boards --json`, so run them
-from the project directory. `<board>` in addresses is the board title or `board_id`; the first
-name used for a board is the only one accepted afterwards.
+from the project directory the first time. `<board>` in addresses is the `board_id`; the board title
+is accepted as an alias, and output always shows the `board_id`.
 
 ## Agent loop
 

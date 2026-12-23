@@ -1,8 +1,8 @@
 //! Вывод для человека и агента; `--json` печатает ответ демона как есть.
 
 use relay_core::api::{
-    Closed, Delivery, Event, EventView, FeedItem, LockStatus, Next, Participant, Published, Stale,
-    Waited,
+    Acquired, Closed, Delivery, Event, EventView, FeedItem, LockStatus, Next, Participant,
+    Published, Stale, Waited,
 };
 use relay_core::duration::human;
 
@@ -149,10 +149,10 @@ pub fn participant(p: &Participant) -> String {
     out
 }
 
-pub fn acquired(s: &LockStatus, holder: &str) -> String {
-    match s.queue.iter().position(|a| a == holder) {
-        Some(index) => format!("НЕ выдана, в очереди {}-й: {}", index + 1, lock(s)),
-        None => format!("выдана: {}", lock(s)),
+pub fn acquired(a: &Acquired) -> String {
+    match a.place {
+        Some(place) => format!("НЕ выдана, в очереди {place}-й: {}", lock(&a.status)),
+        None => format!("выдана: {}", lock(&a.status)),
     }
 }
 

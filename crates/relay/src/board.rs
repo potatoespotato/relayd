@@ -1,12 +1,23 @@
-//! Доска из адреса → её конфиг и сокет `kanband`. Поиск досок от cwd делает `kanban`.
+//! `title` доски в адресах → `board_id`. Поиск досок от cwd делает `kanban`; чего он не видит,
+//! переводит демон по известным ему доскам.
 
+use std::cell::{Cell, OnceCell};
 use std::process::Command;
 
-use relay_core::api::BoardRef;
-use serde_json::Value;
+use relay_core::api::{ApiError, BoardRef, ambiguous_title};
+use relay_core::client::ClientError;
+use relay_core::{Addr, Channel};
 
-/// `None` — от cwd такой доски не видно: демон возьмёт известную ему или откажет.
-pub fn find(name: &str) -> Result<Option<BoardRef>, String> {
+use crate::Failure;
+
+/// Доски, видимые от cwd; `kanban` вызывается один раз и только если в команде есть доска.
+#[derive(Default)]
+pub struct Boards {
+    seen: OnceCell<Result<Vec<BoardRef>, String>>,
+    warned: Cell<bool>,
+}
+
+fn load() -> Result<Vec<BoardRef>, String> {
     let kanban = std::env::var_os("RELAY_KANBAN").unwrap_or_else(|| "kanban".into());
     let shown = kanban.to_string_lossy().into_owned();
     let out = Command::new(&kanban)
@@ -14,17 +25,66 @@ pub fn find(name: &str) -> Result<Option<BoardRef>, String> {
         .output()
         .map_err(|e| format!("{shown}: {e}"))?;
     if !out.status.success() {
-        return Err(format!(
-            "{shown} boards: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("{shown} boards: {}", stderr.trim()));
     }
-    let boards: Vec<Value> =
-        serde_json::from_slice(&out.stdout).map_err(|e| format!("{shown} boards --json: {e}"))?;
-    boards
-        .into_iter()
-        .find(|b| b["board_id"] == name || b["title"] == name)
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|e| format!("{shown} boards --json: {e}"))
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("{shown} boards --json: {e}"))
+}
+
+impl Boards {
+    /// Доска по `board_id` или `title`; `None` — от cwd её не видно.
+    pub fn find(&self, name: &str) -> Result<Option<BoardRef>, Failure> {
+        let boards = self.seen.get_or_init(load).as_ref().map_err(Clone::clone)?;
+        if let Some(exact) = boards.iter().find(|b| b.board_id == name) {
+            return Ok(Some(exact.clone()));
+        }
+        let titled: Vec<&BoardRef> = boards
+            .iter()
+            .filter(|b| b.title.as_deref() == Some(name))
+            .collect();
+        match titled[..] {
+            [] => Ok(None),
+            [one] => Ok(Some(one.clone())),
+            _ => {
+                let ids: Vec<String> = titled.iter().map(|b| b.board_id.clone()).collect();
+                let refusal = ApiError::rejected(ambiguous_title(name, &ids));
+                Err(ClientError::Api(refusal).into())
+            }
+        }
+    }
+
+    /// Сбой `kanban` команду не срывает: доску знает и демон.
+    fn id(&self, name: &str) -> Result<String, Failure> {
+        match self.find(name) {
+            Ok(Some(board)) => Ok(board.board_id),
+            Ok(None) => Ok(name.to_owned()),
+            Err(Failure::Local(e)) => {
+                if !self.warned.replace(true) {
+                    eprintln!("warning: {e}; доску '{name}' ищет демон");
+                }
+                Ok(name.to_owned())
+            }
+            Err(refused) => Err(refused),
+        }
+    }
+
+    pub fn addr(&self, text: &str) -> Result<String, Failure> {
+        let addr: Addr = text.parse()?;
+        let board = self.id(&addr.board)?;
+        Ok(Addr { board, ..addr }.to_string())
+    }
+
+    pub fn channel(&self, text: &str) -> Result<String, Failure> {
+        let channel: Channel = text.parse()?;
+        let board = self.id(channel.board())?;
+        Ok(channel.with_board(board).to_string())
+    }
+
+    /// `<board>/<имя>`; без доски — как есть.
+    pub fn scoped(&self, text: &str) -> Result<String, Failure> {
+        match text.split_once('/') {
+            Some((board, name)) => Ok(format!("{}/{name}", self.id(board)?)),
+            None => Ok(text.to_owned()),
+        }
+    }
 }

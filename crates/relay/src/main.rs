@@ -1,15 +1,17 @@
 //! `relay` — CLI шины. Всё делает демон `relayd`; контракт — SPEC § 6.
 
 mod board;
+mod daemon;
 mod output;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use board::Boards;
 use clap::{Args, Parser, Subcommand};
 use relay_core::api::{
-    AckRequest, AcquireRequest, AddrRequest, AnswerRequest, ChannelRequest, Closed,
+    AckRequest, AcquireRequest, Acquired, AddrRequest, AnswerRequest, ChannelRequest, Closed,
     DecisionRequest, DeliveryState, Done, ErrorKind, EventView, FeedItem, FeedRequest, IdRequest,
     JoinRequest, Joined, Kind, LockRequest, LockStatus, LogRequest, Next, Participant, Published,
     ResourceRequest, Scope, SendRequest, WaitRequest, Waited, WhoRequest,
@@ -114,8 +116,10 @@ enum Cmd {
     },
     /// Отозвать своё событие.
     Cancel { id: i64 },
-    /// Опубликовать решение пользователя.
+    /// Опубликовать решение пользователя; --from — оркестратор, который его получил.
     Decision {
+        #[arg(long)]
+        from: String,
         #[arg(long)]
         channel: String,
         #[arg(long, num_args = 1.., required = true)]
@@ -158,6 +162,9 @@ enum Cmd {
         card: Option<String>,
         #[arg(long)]
         epic: Option<String>,
+        /// История блокировок ресурса; в --card и --epic блокировок нет.
+        #[arg(long)]
+        resource: Option<String>,
     },
 }
 
@@ -176,7 +183,7 @@ struct Held {
 
 #[derive(Subcommand)]
 enum LockAction {
-    /// Взять или встать в очередь.
+    /// Взять или встать в очередь; exit 2 — не выдана, адрес в очереди.
     Acquire {
         #[command(flatten)]
         held: Held,
@@ -264,10 +271,20 @@ fn report(failure: &Failure, as_json: bool) -> ExitCode {
 
 struct Ctx {
     client: Client,
+    boards: Boards,
     json: bool,
 }
 
 impl Ctx {
+    /// Необязательный аргумент с доской внутри.
+    fn named(
+        &self,
+        text: Option<String>,
+        translate: impl Fn(&Boards, &str) -> Result<String, Failure>,
+    ) -> Result<Option<String>, Failure> {
+        text.map(|t| translate(&self.boards, &t)).transpose()
+    }
+
     fn print<T: Serialize>(&self, value: &T, human: impl FnOnce(&T) -> String) -> Outcome {
         let text = if self.json {
             serde_json::to_string(value).map_err(|e| e.to_string())?
@@ -326,8 +343,12 @@ fn started_us() -> Result<i64, String> {
 fn run(cli: Cli) -> Outcome {
     let ctx = Ctx {
         client: Client::new(default_socket()),
+        boards: Boards::default(),
         json: cli.json,
     };
+    // Только в начале команды: `wait`, потерявший демон, ждёт его возвращения, а не запускает
+    // сам — остановка может быть намеренной (обновление, systemd).
+    daemon::ensure(&ctx.client)?;
     match cli.cmd {
         Cmd::Channel { action } => {
             let (channel, open) = match action {
@@ -336,12 +357,12 @@ fn run(cli: Cli) -> Outcome {
             };
             let parsed: Channel = channel.parse()?;
             let board = if open {
-                board::find(parsed.board())?
+                ctx.boards.find(parsed.board())?
             } else {
                 None
             };
             let request = ChannelRequest {
-                channel,
+                channel: ctx.boards.channel(&channel)?,
                 open,
                 board,
             };
@@ -355,11 +376,12 @@ fn run(cli: Cli) -> Outcome {
             session,
         } => {
             let parsed: Addr = addr.parse()?;
+            let translated = channels.iter().map(|c| ctx.boards.channel(c));
             let request = JoinRequest {
-                board: board::find(&parsed.board)?,
-                addr,
+                board: ctx.boards.find(&parsed.board)?,
+                addr: ctx.boards.addr(&addr)?,
                 role,
-                channels,
+                channels: translated.collect::<Result<_, _>>()?,
                 card,
                 session,
             };
@@ -367,15 +389,19 @@ fn run(cli: Cli) -> Outcome {
                 format!("{} вошёл: {}", j.addr, j.channels.join(", "))
             })
         }
-        Cmd::Leave { addr } => ctx.call("/leave", &AddrRequest { addr }, |d: &Done| {
-            d.message.clone()
-        }),
+        Cmd::Leave { addr } => {
+            let addr = ctx.boards.addr(&addr)?;
+            ctx.call("/leave", &AddrRequest { addr }, |d: &Done| {
+                d.message.clone()
+            })
+        }
         Cmd::Wait {
             addrs,
             reconnect_for,
         } => {
+            let translated = addrs.iter().map(|a| ctx.boards.addr(a));
             let request = WaitRequest {
-                addrs,
+                addrs: translated.collect::<Result<_, _>>()?,
                 started_us: started_us()?,
             };
             let waited: Waited = ctx.client.call_blocking("/wait", &request, reconnect_for)?;
@@ -386,8 +412,14 @@ fn run(cli: Cli) -> Outcome {
             let several = request.addrs.len() > 1;
             ctx.print(&waited, |w| output::waited(w, several))
         }
-        Cmd::Next { addr } => ctx.call("/next", &AddrRequest { addr }, |n: &Next| output::next(n)),
-        Cmd::Ack { addr, id, next } => ctx.close("/ack", &AckRequest { addr, id, next }),
+        Cmd::Next { addr } => {
+            let addr = ctx.boards.addr(&addr)?;
+            ctx.call("/next", &AddrRequest { addr }, |n: &Next| output::next(n))
+        }
+        Cmd::Ack { addr, id, next } => {
+            let addr = ctx.boards.addr(&addr)?;
+            ctx.close("/ack", &AckRequest { addr, id, next })
+        }
         Cmd::Answer {
             id,
             from,
@@ -397,7 +429,7 @@ fn run(cli: Cli) -> Outcome {
         } => {
             let request = AnswerRequest {
                 id,
-                from,
+                from: ctx.boards.addr(&from)?,
                 body,
                 reference: absolute(reference)?,
                 next,
@@ -417,9 +449,9 @@ fn run(cli: Cli) -> Outcome {
             blocking,
         } => {
             let request = SendRequest {
-                from,
-                channel,
-                to,
+                from: ctx.boards.addr(&from)?,
+                channel: ctx.boards.channel(&channel)?,
+                to: ctx.named(to, Boards::addr)?,
                 kind,
                 subject,
                 body,
@@ -432,13 +464,15 @@ fn run(cli: Cli) -> Outcome {
         }
         Cmd::Cancel { id } => ctx.call("/cancel", &IdRequest { id }, |d: &Done| d.message.clone()),
         Cmd::Decision {
+            from,
             channel,
             cards,
             scope,
             body,
         } => {
             let request = DecisionRequest {
-                channel,
+                from: ctx.boards.addr(&from)?,
+                channel: ctx.boards.channel(&channel)?,
                 cards,
                 scope,
                 body,
@@ -453,12 +487,17 @@ fn run(cli: Cli) -> Outcome {
             channel,
             card,
         } => {
+            // relayd — отправитель событий lock, не адрес.
+            let sender = |boards: &Boards, from: &str| match from {
+                "relayd" => Ok(from.to_owned()),
+                _ => boards.addr(from),
+            };
             let request = FeedRequest {
-                addr,
-                from,
+                addr: ctx.named(addr, Boards::addr)?,
+                from: ctx.named(from, sender)?,
                 state,
-                channel,
-                card,
+                channel: ctx.named(channel, Boards::channel)?,
+                card: ctx.named(card, Boards::scoped)?,
             };
             ctx.call("/feed", &request, |items: &Vec<FeedItem>| {
                 output::lines(items, output::feed_line)
@@ -466,15 +505,25 @@ fn run(cli: Cli) -> Outcome {
         }
         Cmd::Lock { action } => lock(&ctx, action),
         Cmd::Who { channel } => {
+            let channel = ctx.named(channel, Boards::channel)?;
             ctx.call("/who", &WhoRequest { channel }, |all: &Vec<Participant>| {
                 output::lines(all, output::participant)
             })
         }
-        Cmd::Log { card, epic } => ctx.call(
-            "/log",
-            &LogRequest { card, epic },
-            |all: &Vec<EventView>| output::lines(all, output::view),
-        ),
+        Cmd::Log {
+            card,
+            epic,
+            resource,
+        } => {
+            let request = LogRequest {
+                card: ctx.named(card, Boards::scoped)?,
+                epic: ctx.named(epic, Boards::scoped)?,
+                resource,
+            };
+            ctx.call("/log", &request, |all: &Vec<EventView>| {
+                output::lines(all, output::view)
+            })
+        }
     }
 }
 
@@ -488,17 +537,19 @@ fn lock(ctx: &Ctx, action: LockAction) -> Outcome {
         } => {
             let request = AcquireRequest {
                 resource: held.resource,
-                holder: held.holder,
+                holder: ctx.boards.addr(&held.holder)?,
                 wait,
                 lease_ms: millis(lease),
             };
-            let status: LockStatus = if wait {
+            let state: Acquired = if wait {
                 ctx.client
                     .call_blocking("/lock/acquire", &request, reconnect_for)?
             } else {
                 ctx.client.call("/lock/acquire", &request)?
             };
-            return ctx.print(&status, |s| output::acquired(s, &request.holder));
+            ctx.print(&state, output::acquired)?;
+            // Код успеха без блокировки прошёл бы в `relay lock acquire … && работа`.
+            return Ok(ExitCode::from(if state.granted { 0 } else { REJECTED }));
         }
         LockAction::Status { resource } => {
             let request = ResourceRequest { resource };
@@ -509,7 +560,7 @@ fn lock(ctx: &Ctx, action: LockAction) -> Outcome {
     };
     let request = LockRequest {
         resource: held.resource,
-        holder: held.holder,
+        holder: ctx.boards.addr(&held.holder)?,
         lease_ms: millis(lease),
     };
     ctx.call(route, &request, |s: &LockStatus| output::lock(s))
