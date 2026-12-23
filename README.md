@@ -24,8 +24,8 @@ user's session D-Bus: a daemon started from an agent's shell inherits it from th
 `systemd --user` service always has it. Set `RELAY_SOCKET` for both to use another socket.
 
 `relay join` and `relay channel open` find the board through `kanban boards --json`, so run them
-from the project directory the first time. `<board>` in addresses is the `board_id`; the board title
-is accepted as an alias, and output always shows the `board_id`.
+from the project directory the first time. `<board>` in addresses is the daemon's numeric board id,
+the board title or the kanban `board_id`; output always shows the number. `relay boards` lists them.
 
 ## Agent loop
 
