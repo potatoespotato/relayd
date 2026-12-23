@@ -1,0 +1,119 @@
+//! Схема хранилища. Время — миллисекунды с эпохи: ранг и пороги считаются в SQL.
+
+/// Миграции по порядку; `PRAGMA user_version` = число применённых.
+pub const MIGRATIONS: &[&str] = &[r#"
+-- Доска под именем из адресов. UNIQUE(board_id): два имени одной доски дали бы два адреса
+-- одному участнику. seq — курсор kanband /events.
+CREATE TABLE boards (
+  name TEXT PRIMARY KEY,
+  board_id TEXT NOT NULL UNIQUE,
+  config TEXT NOT NULL,
+  socket TEXT NOT NULL,
+  seq INTEGER NOT NULL
+);
+
+CREATE TABLE channels (
+  name TEXT PRIMARY KEY,
+  board TEXT NOT NULL REFERENCES boards(name),
+  epic TEXT,
+  state TEXT NOT NULL CHECK (state IN ('open', 'closed'))
+);
+
+CREATE TABLE participants (
+  addr TEXT PRIMARY KEY,
+  role TEXT NOT NULL CHECK (role IN ('orch', 'agent', 'train')),
+  board TEXT NOT NULL REFERENCES boards(name),
+  epic TEXT,
+  card TEXT,
+  session TEXT,
+  state TEXT NOT NULL CHECK (state IN ('joined', 'left')),
+  last_seen INTEGER NOT NULL,
+  -- Начало отсутствия, записанное в журнал; NULL — участник на месте.
+  absent_since INTEGER,
+  -- Уведомление об этом отсутствии уже ушло.
+  absence_notified INTEGER NOT NULL DEFAULT 0 CHECK (absence_notified IN (0, 1))
+);
+
+-- leave строку не удаляет: по ней log --epic находит блокировки и отсутствия участника.
+CREATE TABLE members (
+  channel TEXT NOT NULL REFERENCES channels(name),
+  addr TEXT NOT NULL REFERENCES participants(addr),
+  PRIMARY KEY (channel, addr)
+) WITHOUT ROWID;
+-- stale: каналы оркестратора.
+CREATE INDEX members_addr ON members(addr);
+
+-- AUTOINCREMENT: id монотонный и после удаления старых событий.
+-- reply_to без FK: исходное событие может уйти по сроку раньше ответа.
+CREATE TABLE events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  created_at INTEGER NOT NULL,
+  channel TEXT NOT NULL,
+  board TEXT NOT NULL,
+  epic TEXT,
+  card TEXT,
+  from_addr TEXT NOT NULL,
+  to_addr TEXT,
+  kind TEXT NOT NULL CHECK (kind IN
+    ('assessment', 'question', 'answer', 'report', 'notice', 'decision', 'lock', 'presence')),
+  scope TEXT CHECK (scope IN ('card', 'epic', 'board')),
+  subject TEXT NOT NULL,
+  body TEXT NOT NULL CHECK (length(CAST(body AS BLOB)) <= 2048),
+  ref TEXT,
+  reply_to INTEGER,
+  blocking INTEGER NOT NULL CHECK (blocking IN (0, 1)),
+  CHECK ((kind = 'decision') = (scope IS NOT NULL)),
+  CHECK (from_addr <> 'user' OR kind = 'decision')
+);
+-- Удаление по сроку.
+CREATE INDEX events_created ON events(created_at);
+-- Долгое ожидание ответа.
+CREATE INDEX events_blocking ON events(created_at) WHERE blocking = 1;
+
+-- Карточки события: одна у обычного, несколько у decision.
+CREATE TABLE event_cards (
+  event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+  card TEXT NOT NULL,
+  epic TEXT,
+  PRIMARY KEY (event_id, card)
+) WITHOUT ROWID;
+-- log --card и закрытие карточки.
+CREATE INDEX event_cards_card ON event_cards(card);
+
+CREATE TABLE deliveries (
+  event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+  recipient TEXT NOT NULL REFERENCES participants(addr),
+  state TEXT NOT NULL CHECK (state IN ('new', 'taken', 'done', 'cancelled')),
+  taken_at INTEGER,
+  closed_at INTEGER,
+  PRIMARY KEY (event_id, recipient),
+  CHECK (state <> 'taken' OR taken_at IS NOT NULL),
+  CHECK ((state IN ('done', 'cancelled')) = (closed_at IS NOT NULL))
+) WITHOUT ROWID;
+-- Один открытый элемент на адрес.
+CREATE UNIQUE INDEX deliveries_one_taken ON deliveries(recipient) WHERE state = 'taken';
+-- next, wait, stale: элементы адреса в данном состоянии.
+CREATE INDEX deliveries_inbox ON deliveries(recipient, state);
+
+-- blocking-события, о долгом ожидании которых пользователь уже уведомлён.
+CREATE TABLE overdue_notified (
+  event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE
+);
+
+CREATE TABLE locks (
+  resource TEXT PRIMARY KEY,
+  holder TEXT NOT NULL REFERENCES participants(addr),
+  acquired_at INTEGER NOT NULL,
+  lease_until INTEGER NOT NULL,
+  lease_ms INTEGER NOT NULL
+);
+
+-- Порядок очереди — id.
+CREATE TABLE lock_queue (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  resource TEXT NOT NULL REFERENCES locks(resource) DEFERRABLE INITIALLY DEFERRED,
+  addr TEXT NOT NULL REFERENCES participants(addr),
+  lease_ms INTEGER NOT NULL,
+  UNIQUE (resource, addr)
+);
+"#];
