@@ -33,11 +33,20 @@ fn load() -> Result<Vec<BoardRef>, String> {
 
 impl Boards {
     /// Доска по `board_id` или `title`; `None` — от cwd её не видно либо это `id`: его знает демон.
+    /// Сбой `kanban` команду не срывает: доску может знать демон.
     pub fn find(&self, name: &str) -> Result<Option<BoardRef>, Failure> {
         if is_board_number(name) {
             return Ok(None);
         }
-        let boards = self.seen.get_or_init(load).as_ref().map_err(Clone::clone)?;
+        let boards = match self.seen.get_or_init(load) {
+            Ok(boards) => boards,
+            Err(e) => {
+                if !self.warned.replace(true) {
+                    eprintln!("warning: {e}; доску '{name}' ищет демон");
+                }
+                return Ok(None);
+            }
+        };
         if let Some(exact) = boards.iter().find(|b| b.board_id == name) {
             return Ok(Some(exact.clone()));
         }
@@ -56,19 +65,11 @@ impl Boards {
         }
     }
 
-    /// Сбой `kanban` команду не срывает: доску знает и демон.
     fn id(&self, name: &str) -> Result<String, Failure> {
-        match self.find(name) {
-            Ok(Some(board)) => Ok(board.board_id),
-            Ok(None) => Ok(name.to_owned()),
-            Err(Failure::Local(e)) => {
-                if !self.warned.replace(true) {
-                    eprintln!("warning: {e}; доску '{name}' ищет демон");
-                }
-                Ok(name.to_owned())
-            }
-            Err(refused) => Err(refused),
-        }
+        Ok(match self.find(name)? {
+            Some(board) => board.board_id,
+            None => name.to_owned(),
+        })
     }
 
     pub fn addr(&self, text: &str) -> Result<String, Failure> {

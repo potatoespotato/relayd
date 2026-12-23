@@ -353,6 +353,14 @@ pub fn bad_request(message: String) -> ApiError {
     ApiError::new(ErrorKind::BadRequest, message)
 }
 
+/// `Drop` идёт в потоке tokio, а запись в SQLite его блокирует: унести её в пул.
+fn off_async(f: impl FnOnce() + Send + 'static) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => drop(runtime.spawn_blocking(f)),
+        Err(_) => f(),
+    }
+}
+
 /// Соединение `wait` открыто, пока жив этот объект: обрыв клиента роняет future обработчика.
 pub struct WaitGuard {
     app: Arc<App>,
@@ -362,10 +370,14 @@ pub struct WaitGuard {
 
 impl Drop for WaitGuard {
     fn drop(&mut self) {
-        for addr in &self.addrs {
-            self.app.wait_ended(addr);
-        }
-        lock(&self.app.waits).retain(|_, slot| slot.id != self.id);
+        let (app, id) = (self.app.clone(), self.id);
+        let addrs = std::mem::take(&mut self.addrs);
+        off_async(move || {
+            for addr in &addrs {
+                app.wait_ended(addr);
+            }
+            lock(&app.waits).retain(|_, slot| slot.id != id);
+        });
     }
 }
 
@@ -376,13 +388,16 @@ pub struct LockWaitGuard {
 
 impl Drop for LockWaitGuard {
     fn drop(&mut self) {
-        self.app.wait_ended(&self.key.1);
-        let mut waits = lock(&self.app.lock_waits);
-        if let Some(open) = waits.get_mut(&self.key) {
-            *open -= 1;
-            if *open == 0 {
-                waits.remove(&self.key);
+        let (app, key) = (self.app.clone(), std::mem::take(&mut self.key));
+        off_async(move || {
+            app.wait_ended(&key.1);
+            let mut waits = lock(&app.lock_waits);
+            if let Some(open) = waits.get_mut(&key) {
+                *open -= 1;
+                if *open == 0 {
+                    waits.remove(&key);
+                }
             }
-        }
+        });
     }
 }

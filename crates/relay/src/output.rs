@@ -153,12 +153,13 @@ pub fn participant(p: &Participant) -> String {
 pub fn acquired(a: &Acquired) -> String {
     match a.place {
         Some(place) => format!("НЕ выдана, в очереди {place}-й: {}", lock(&a.status)),
+        None if a.already => format!("уже выдана тебе: {}", lock(&a.status)),
         None => format!("выдана: {}", lock(&a.status)),
     }
 }
 
-pub fn released(holder: &str, s: &LockStatus) -> String {
-    format!("{holder} отпустил {}; сейчас: {}", s.resource, lock(s))
+pub fn released(s: &LockStatus) -> String {
+    format!("отпущено; сейчас: {}", lock(s))
 }
 
 pub fn boards(all: &[Board]) -> String {

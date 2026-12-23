@@ -251,6 +251,11 @@ impl World {
         (out.status.code().unwrap(), error)
     }
 
+    /// Только код: в stderr есть ещё и предупреждение.
+    pub fn fails_code(&self, args: &[&str]) -> i32 {
+        self.relay(args).status.code().unwrap()
+    }
+
     pub fn background(&self, args: &[&str]) -> Background {
         let mut cmd = self.command(args);
         cmd.stdout(Stdio::piped()).stderr(Stdio::null());

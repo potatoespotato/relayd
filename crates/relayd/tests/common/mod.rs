@@ -135,6 +135,12 @@ impl Kanband {
         std::fs::write(self.dir.join("boards.json"), json!(boards).to_string()).unwrap();
     }
 
+    #[allow(dead_code)] // нужен не каждому тестовому бинарнику
+    pub fn move_card(&self, card: &str, epic: &str) {
+        let mut board = self.board.lock().unwrap();
+        board.cards.insert(card.into(), Some(epic.into()));
+    }
+
     /// `kanban done` или `kanban diverge`: событие смены статуса, время — сейчас.
     #[allow(dead_code)] // нужен не каждому тестовому бинарнику
     pub fn close_card(&self, card: &str, status: &str) {

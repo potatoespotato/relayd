@@ -385,7 +385,9 @@ fn broken_kanban_does_not_stop_a_known_board() {
         warning.starts_with("warning: /nonexistent/kanban: "),
         "{warning}"
     );
-    assert_eq!(w.fails(&["join", "orch:b/X", "--role", "orch"]).0, 1);
+    let join = w.relay(&["join", "orch:b/X", "--role", "orch"]);
+    assert_eq!(join.status.code(), Some(0), "доску знает демон");
+    assert_eq!(w.fails_code(&["join", "orch:ghost/X", "--role", "orch"]), 2);
     // id переводить не нужно: kanban не вызывается.
     let next = w.relay(&["next", ORCH]);
     assert_eq!((next.status.code(), next.stderr), (Some(0), vec![]));
@@ -534,7 +536,7 @@ fn repeated_acquire_applies_a_new_lease_only() {
     acquire(A2, "5m");
     acquire(A2, "2h");
     let released = w.ok(&["lock", "release", QA, "--holder", A1]);
-    let start = format!("{A1} отпустил {QA}; сейчас: {QA} держит {A2} до ");
+    let start = format!("отпущено; сейчас: {QA} держит {A2} до ");
     assert!(released.starts_with(&start), "{released}");
     w.pass(MIN * 90);
     assert_eq!(
@@ -584,4 +586,50 @@ fn decision_text_is_printed_once() {
         150 + "ждёт".matches('д').count(),
         "{shown}"
     );
+}
+
+#[test]
+fn moved_card_leaves_the_channel_of_the_old_epic() {
+    let w = World::epic_x();
+    w.ok(&["channel", "open", "epic:b/Y"]);
+    w.kanband.move_card("c-1", "Y");
+    w.ok(&["join", A1, "--role", "agent"]);
+    let members = |channel: &str| -> Vec<String> {
+        let who = w.json(&["who", "--channel", channel]);
+        let rows = who.as_array().unwrap().iter();
+        rows.map(|p| p["addr"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(members("epic:1/X"), [A2, ORCH]);
+    assert_eq!(members("epic:1/Y"), [A1]);
+    // Канал, названный явно, остаётся.
+    w.ok(&["join", A1, "--role", "agent", "--channel", "epic:1/X"]);
+    assert_eq!(members("epic:1/X"), [A1, A2, ORCH]);
+}
+
+#[test]
+fn second_leave_changes_nothing() {
+    let w = World::epic_x();
+    w.ok(&["leave", A1]);
+    w.ok(&["leave", A1]);
+    let log = w.json(&["log", "--card", "c-1"]);
+    let events = log.as_array().unwrap().iter();
+    assert_eq!(events.filter(|e| e["subject"] == "вышел").count(), 1);
+}
+
+#[test]
+fn usage_error_is_json_when_asked() {
+    let w = World::new();
+    let (code, error) = w.fails(&["next"]);
+    assert_eq!(code, 1);
+    let text = error["error"].as_str().unwrap();
+    assert!(text.contains("<ADDR>"), "{text}");
+}
+
+#[test]
+fn holder_sees_that_the_lock_was_already_his() {
+    let w = World::epic_x();
+    let acquire = || w.ok(&["lock", "acquire", QA, "--holder", A1]);
+    assert!(acquire().starts_with("выдана: "));
+    assert!(acquire().starts_with("уже выдана тебе: "));
 }

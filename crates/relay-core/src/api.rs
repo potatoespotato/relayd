@@ -406,6 +406,8 @@ pub struct LockStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Acquired {
     pub granted: bool,
+    /// Адрес держал блокировку и до этого вызова.
+    pub already: bool,
     /// Место в очереди с 1, если не выдана.
     pub place: Option<usize>,
     #[serde(flatten)]

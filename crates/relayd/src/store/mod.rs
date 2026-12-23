@@ -358,13 +358,14 @@ impl Store {
         let tx = self.conn.transaction()?;
         let name = addr.to_string();
         let card = (addr.role == Role::Agent).then_some(addr.name.as_str());
-        let was_absent: Option<bool> = tx
+        let before: Option<(bool, Option<String>)> = tx
             .query_row(
-                "SELECT absent_since IS NOT NULL FROM participants WHERE addr = ?1",
+                "SELECT absent_since IS NOT NULL, epic FROM participants WHERE addr = ?1",
                 [&name],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
+        let (was_absent, old_epic) = before.unwrap_or_default();
         tx.execute(
             "INSERT INTO participants (addr, role, board, epic, card, session, state, last_seen)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'joined', ?7)
@@ -381,6 +382,17 @@ impl Store {
                 now
             ],
         )?;
+        // Карточка переехала: канал прежнего эпика агенту больше не положен.
+        if let Some(old) = old_epic.filter(|old| Some(old.as_str()) != epic) {
+            let channel = Channel::Epic {
+                board: addr.board.clone(),
+                epic: old,
+            };
+            tx.execute(
+                "DELETE FROM members WHERE channel = ?1 AND addr = ?2",
+                [&channel.to_string(), &name],
+            )?;
+        }
         for channel in channels {
             require_open(&tx, channel)?;
             tx.execute(
@@ -393,7 +405,7 @@ impl Store {
             None => "вошёл".to_owned(),
         };
         let who = member(&tx, &name)?;
-        if was_absent == Some(true) {
+        if was_absent {
             presence(&tx, &who, "вернулся", now)?;
         }
         presence(&tx, &who, &subject, now)?;
@@ -402,9 +414,13 @@ impl Store {
     }
 
     /// Уход добровольный: блокировки участника отдаются сразу, очередь входящих остаётся.
+    /// Повторный уход ничего не меняет.
     pub fn leave(&mut self, addr: &str, env: &Env<'_>) -> Result<()> {
         let tx = self.conn.transaction()?;
         let who = member(&tx, addr)?;
+        if !who.joined {
+            return Ok(());
+        }
         locks::drop_all(&tx, &who, env)?;
         tx.execute(
             "UPDATE participants SET state = 'left', absent_since = NULL, absence_notified = 0

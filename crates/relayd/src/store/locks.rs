@@ -20,12 +20,14 @@ impl Store {
         let who = joined(&tx, addr)?;
         expire(&tx, env)?;
         let lease = lease_ms.unwrap_or(ms(env.limits.lock_lease));
-        match holder(&tx, resource)? {
+        let current = holder(&tx, resource)?;
+        let already = current.as_deref() == Some(addr);
+        match current {
             None => {
                 grant(&tx, resource, addr, lease, env)?;
                 lock_event(&tx, &who, "взята", resource, env, false)?;
             }
-            Some(current) if current == addr => {
+            Some(_) if already => {
                 tx.execute(
                     "UPDATE locks SET lease_ms = ?1, lease_until = ?2 + ?1
                      WHERE resource = ?3 AND lease_ms <> ?1",
@@ -42,7 +44,10 @@ impl Store {
         }
         let status = status(&tx, resource)?;
         tx.commit()?;
-        Ok(acquired(status, addr))
+        Ok(Acquired {
+            already,
+            ..acquired(status, addr)
+        })
     }
 
     pub fn renew(
@@ -99,6 +104,7 @@ impl Store {
 pub fn acquired(status: LockStatus, addr: &str) -> Acquired {
     Acquired {
         granted: status.holder.as_deref() == Some(addr),
+        already: false,
         place: status.queue.iter().position(|a| a == addr).map(|i| i + 1),
         status,
     }

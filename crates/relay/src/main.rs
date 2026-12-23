@@ -288,7 +288,11 @@ fn main() -> ExitCode {
         Err(e) => {
             // Код 2 у clap занят отказом шины (SPEC § 6): ошибка в аргументах — 1.
             let code = if e.use_stderr() { 1 } else { 0 };
-            if let Err(io) = e.print() {
+            if code != 0 && std::env::args_os().any(|arg| arg == "--json") {
+                let text = e.render().to_string();
+                let text = text.trim().trim_start_matches("error: ");
+                eprintln!("{}", json!({ "error": text, "open": null }));
+            } else if let Err(io) = e.print() {
                 eprintln!("error: {io}");
             }
             return ExitCode::from(code);
@@ -623,7 +627,7 @@ fn lock(ctx: &Ctx, action: LockAction) -> Outcome {
     };
     if release {
         return ctx.call("/lock/release", &request, |s: &LockStatus| {
-            output::released(&held.holder, s)
+            output::released(s)
         });
     }
     ctx.call("/lock/renew", &request, |s: &LockStatus| output::lock(s))
