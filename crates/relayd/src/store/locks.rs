@@ -7,8 +7,8 @@ use super::query::iso;
 use super::{Env, Member, Result, Store, about, joined, member, ms, reject};
 
 impl Store {
-    /// Взять или встать в очередь. Держателю и ожидающему повтор ничего не меняет:
-    /// `--wait` повторяет вызов после переподключения.
+    /// Взять или встать в очередь. Повтор с тем же сроком ничего не меняет: `--wait` повторяет
+    /// вызов после переподключения. Другой явный срок применяется: держателю — от сейчас.
     pub fn acquire(
         &mut self,
         resource: &str,
@@ -25,12 +25,18 @@ impl Store {
                 grant(&tx, resource, addr, lease, env)?;
                 lock_event(&tx, &who, "взята", resource, env, false)?;
             }
-            Some(current) if current == addr => {}
+            Some(current) if current == addr => {
+                tx.execute(
+                    "UPDATE locks SET lease_ms = ?1, lease_until = ?2 + ?1
+                     WHERE resource = ?3 AND lease_ms <> ?1",
+                    params![lease_ms, env.now, resource],
+                )?;
+            }
             Some(_) => {
                 tx.execute(
                     "INSERT INTO lock_queue (resource, addr, lease_ms) VALUES (?1, ?2, ?3)
-                     ON CONFLICT DO NOTHING",
-                    params![resource, addr, lease],
+                     ON CONFLICT (resource, addr) DO UPDATE SET lease_ms = coalesce(?4, lease_ms)",
+                    params![resource, addr, lease, lease_ms],
                 )?;
             }
         }

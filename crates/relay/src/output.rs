@@ -1,8 +1,8 @@
 //! Вывод для человека и агента; `--json` печатает ответ демона как есть.
 
 use relay_core::api::{
-    Acquired, Closed, Delivery, Event, EventView, FeedItem, LockStatus, Next, Participant,
-    Published, Stale, Waited,
+    Acquired, Board, Closed, Delivery, Event, EventView, FeedItem, Kind, LockStatus, Next,
+    Participant, Published, Stale, Waited,
 };
 use relay_core::duration::human;
 
@@ -42,11 +42,12 @@ fn head(e: &Event) -> String {
 
 /// Тема, текст, `ref` и `reply_to`.
 fn content(e: &Event) -> String {
-    let mut out = e.subject.clone();
-    if !e.body.is_empty() && e.body != e.subject {
-        out += "\n\n";
-        out += &e.body;
-    }
+    // Тема решения — начало его текста.
+    let mut out = match e.kind {
+        Kind::Decision => e.body.clone(),
+        _ if e.body.is_empty() || e.body == e.subject => e.subject.clone(),
+        _ => format!("{}\n\n{}", e.subject, e.body),
+    };
     if let Some(reference) = &e.reference {
         out += &format!("\n\nref: {reference}");
     }
@@ -154,6 +155,20 @@ pub fn acquired(a: &Acquired) -> String {
         Some(place) => format!("НЕ выдана, в очереди {place}-й: {}", lock(&a.status)),
         None => format!("выдана: {}", lock(&a.status)),
     }
+}
+
+pub fn released(holder: &str, s: &LockStatus) -> String {
+    format!("{holder} отпустил {}; сейчас: {}", s.resource, lock(s))
+}
+
+pub fn boards(all: &[Board]) -> String {
+    if all.is_empty() {
+        return "досок нет: первый join или channel open — из папки проекта".into();
+    }
+    lines(all, |b| {
+        let title = b.title.as_deref().unwrap_or("—");
+        format!("{} {title} · {} · {}", b.id, b.board_id, b.folder.display())
+    })
 }
 
 pub fn lock(s: &LockStatus) -> String {

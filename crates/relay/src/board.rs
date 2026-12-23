@@ -1,10 +1,10 @@
-//! `title` доски в адресах → `board_id`. Поиск досок от cwd делает `kanban`; чего он не видит,
-//! переводит демон по известным ему доскам.
+//! `title` доски в адресах → `board_id`; в `id` его переводит демон. Поиск досок от cwd делает
+//! `kanban`; чего он не видит, демон ищет среди известных ему досок.
 
 use std::cell::{Cell, OnceCell};
 use std::process::Command;
 
-use relay_core::api::{ApiError, BoardRef, ambiguous_title};
+use relay_core::api::{ApiError, BoardRef, ambiguous_title, is_board_number};
 use relay_core::client::ClientError;
 use relay_core::{Addr, Channel};
 
@@ -32,8 +32,11 @@ fn load() -> Result<Vec<BoardRef>, String> {
 }
 
 impl Boards {
-    /// Доска по `board_id` или `title`; `None` — от cwd её не видно.
+    /// Доска по `board_id` или `title`; `None` — от cwd её не видно либо это `id`: его знает демон.
     pub fn find(&self, name: &str) -> Result<Option<BoardRef>, Failure> {
+        if is_board_number(name) {
+            return Ok(None);
+        }
         let boards = self.seen.get_or_init(load).as_ref().map_err(Clone::clone)?;
         if let Some(exact) = boards.iter().find(|b| b.board_id == name) {
             return Ok(Some(exact.clone()));
@@ -47,7 +50,7 @@ impl Boards {
             [one] => Ok(Some(one.clone())),
             _ => {
                 let ids: Vec<String> = titled.iter().map(|b| b.board_id.clone()).collect();
-                let refusal = ApiError::rejected(ambiguous_title(name, &ids));
+                let refusal = ApiError::rejected(ambiguous_title(name, "board_id", &ids));
                 Err(ClientError::Api(refusal).into())
             }
         }

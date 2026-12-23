@@ -12,10 +12,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use relay_core::api::{
-    AckRequest, AcquireRequest, Acquired, AddrRequest, AnswerRequest, ApiError, ChannelRequest,
-    Closed, DecisionRequest, Done, ErrorKind, EventView, FeedItem, FeedRequest, IdRequest,
-    JoinRequest, Joined, LockRequest, LockStatus, LogRequest, Next, Participant, Published,
-    ResourceRequest, SendRequest, WaitRequest, Waited, WhoRequest,
+    AckRequest, AcquireRequest, Acquired, AddrRequest, AnswerRequest, ApiError, Board,
+    BoardsRequest, CancelRequest, ChannelRequest, Closed, DecisionRequest, Done, ErrorKind,
+    EventView, FeedItem, FeedRequest, IdRequest, JoinRequest, Joined, LockRequest, LockStatus,
+    LogRequest, Next, Participant, Published, ResourceRequest, SendRequest, WaitRequest, Waited,
+    WhoRequest,
 };
 use relay_core::{Addr, Channel, Role};
 use serde_json::json;
@@ -51,6 +52,7 @@ type Reply<T> = Result<Json<T>, Failure>;
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/health", post(|| async { Json(json!({ "ok": true })) }))
+        .route("/boards", post(boards))
         .route("/channel", post(channel))
         .route("/join", post(join))
         .route("/leave", post(leave))
@@ -108,11 +110,11 @@ async fn channel(State(app): State<Arc<App>>, Json(req): Json<ChannelRequest>) -
         if let Channel::Direct(_) = channel {
             return Err(bad_request(format!("{channel} существует неявно")));
         }
-        let board = app.board(channel.board(), req.board.as_ref())?.reference;
+        let board = app.board(channel.board(), req.board.as_ref())?;
         if let (true, Channel::Epic { epic, .. }) = (req.open, &channel) {
-            kanband::require_epic(&board, epic)?;
+            kanband::require_epic(&board.reference, epic)?;
         }
-        let channel = channel.with_board(board.board_id);
+        let channel = channel.with_board(board.id);
         app.write(|store, _| store.set_channel(&channel, req.open))?;
         let state = if req.open {
             "открыт"
@@ -140,13 +142,13 @@ async fn join(State(app): State<Arc<App>>, Json(req): Json<JoinRequest>) -> Repl
         {
             return Err(bad_request(format!("--card {card}: адрес {given}")));
         }
-        let reference = app.board(&given.board, req.board.as_ref())?.reference;
+        let board = app.board(&given.board, req.board.as_ref())?;
         let epic = match role {
-            Role::Agent => kanband::card(&reference, &given.name)?.epic,
+            Role::Agent => kanband::card(&board.reference, &given.name)?.epic,
             Role::Orch => Some(given.name.clone()),
             Role::Train => None,
         };
-        let board = reference.board_id;
+        let board = board.id;
         let mut channels: Vec<Channel> = epic
             .iter()
             .map(|epic| Channel::Epic {
@@ -311,9 +313,15 @@ async fn decision(
     .await
 }
 
-async fn cancel(State(app): State<Arc<App>>, Json(req): Json<IdRequest>) -> Reply<Done> {
+async fn boards(State(app): State<Arc<App>>, Json(_): Json<BoardsRequest>) -> Reply<Vec<Board>> {
+    reply(&app, |app| app.read(|store, _| store.boards())).await
+}
+
+async fn cancel(State(app): State<Arc<App>>, Json(req): Json<CancelRequest>) -> Reply<Done> {
     reply(&app, move |app| {
-        let count = app.write(|store, env| store.cancel(req.id, env.now))?;
+        let from = app.addr(&req.from)?.to_string();
+        app.touch(&from)?;
+        let count = app.write(|store, env| store.cancel(req.id, &from, env.now))?;
         Ok(Done {
             message: format!("#{} отозвано, получателей: {count}", req.id),
         })

@@ -11,10 +11,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use board::Boards;
 use clap::{Args, Parser, Subcommand};
 use relay_core::api::{
-    AckRequest, AcquireRequest, Acquired, AddrRequest, AnswerRequest, ChannelRequest, Closed,
-    DecisionRequest, DeliveryState, Done, ErrorKind, EventView, FeedItem, FeedRequest, IdRequest,
-    JoinRequest, Joined, Kind, LockRequest, LockStatus, LogRequest, Next, Participant, Published,
-    ResourceRequest, Scope, SendRequest, WaitRequest, Waited, WhoRequest,
+    AckRequest, AcquireRequest, Acquired, AddrRequest, AnswerRequest, Board, BoardsRequest,
+    CancelRequest, ChannelRequest, Closed, DecisionRequest, DeliveryState, Done, ErrorKind,
+    EventView, FeedItem, FeedRequest, IdRequest, JoinRequest, Joined, Kind, LockRequest,
+    LockStatus, LogRequest, Next, Participant, Published, ResourceRequest, Scope, SendRequest,
+    WaitRequest, Waited, WhoRequest,
 };
 use relay_core::client::{Client, ClientError, default_socket};
 use relay_core::{Addr, Channel, duration};
@@ -25,6 +26,8 @@ const REJECTED: u8 = 2;
 const REPLACED: u8 = 3;
 
 /// Шина сообщений оркестраторов, агентов и merge-train: CLI демона relayd.
+///
+/// <board> в адресах и каналах — id, title или board_id доски; вывод всегда с id (relay boards).
 #[derive(Parser)]
 #[command(name = "relay")]
 struct Cli {
@@ -37,6 +40,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Доски, известные демону: id, title, board_id, папка.
+    Boards,
     /// Канал эпика: открыть при старте, закрыть в конце.
     Channel {
         #[command(subcommand)]
@@ -44,6 +49,7 @@ enum Cmd {
     },
     /// Войти в шину; повторный вход той же сессией или новой сохраняет очередь.
     Join {
+        /// Свой адрес: orch:<board>/<epic>, agent:<board>/<card>, train:<board>/<n>.
         addr: String,
         /// orch, agent или train.
         #[arg(long)]
@@ -51,15 +57,21 @@ enum Cmd {
         /// Каналы сверх каналов роли.
         #[arg(long = "channel")]
         channels: Vec<String>,
+        /// Карточка агента; должна совпадать с адресом.
         #[arg(long)]
         card: Option<String>,
+        /// Метка сессии для who: id сессии или терминала.
         #[arg(long)]
         session: Option<String>,
     },
     /// Выйти из шины; блокировки освобождаются, очередь остаётся.
-    Leave { addr: String },
+    Leave {
+        /// Свой адрес: orch:<board>/<epic>, agent:<board>/<card>, train:<board>/<n>.
+        addr: String,
+    },
     /// Ждать непустой очереди (под run_in_background). Exit 3 — заменён другим wait.
     Wait {
+        /// Свои адреса: у агента группы — по одному на карточку.
         #[arg(required = true)]
         addrs: Vec<String>,
         /// Сколько переподключаться к недоступному демону.
@@ -67,10 +79,15 @@ enum Cmd {
         reconnect_for: Duration,
     },
     /// Взять верхнее по рангу событие.
-    Next { addr: String },
+    Next {
+        /// Свой адрес: orch:<board>/<epic>, agent:<board>/<card>, train:<board>/<n>.
+        addr: String,
+    },
     /// Закрыть notice, answer, decision, lock.
     Ack {
+        /// Свой адрес: orch:<board>/<epic>, agent:<board>/<card>, train:<board>/<n>.
         addr: String,
+        /// Событие, взятое через next.
         id: i64,
         /// Сразу взять следующее.
         #[arg(long)]
@@ -78,11 +95,15 @@ enum Cmd {
     },
     /// Ответить на question, assessment, report и закрыть его.
     Answer {
+        /// Событие, взятое через next.
         id: i64,
+        /// Свой адрес: orch:<board>/<epic>, agent:<board>/<card>, train:<board>/<n>.
         #[arg(long)]
         from: String,
+        /// Текст до 2 КБ; длиннее — в файл и --ref.
         #[arg(long)]
         body: String,
+        /// Файл с подробностями.
         #[arg(long = "ref")]
         reference: Option<PathBuf>,
         /// Сразу взять следующее.
@@ -91,42 +112,59 @@ enum Cmd {
     },
     /// Опубликовать assessment, question, report или notice.
     Send {
+        /// Свой адрес: orch:<board>/<epic>, agent:<board>/<card>, train:<board>/<n>.
         #[arg(long)]
         from: String,
+        /// epic:<board>/<epic>, board:<board> или direct:<адрес>.
         #[arg(long)]
         channel: String,
+        /// Один адресат, в том числе другой агент; без него — оркестраторы канала.
         #[arg(long)]
         to: Option<String>,
+        /// assessment, question, report или notice.
         #[arg(long)]
         kind: Kind,
+        /// Тема, одна строка.
         #[arg(long)]
         subject: String,
+        /// Текст до 2 КБ; длиннее — в файл и --ref.
         #[arg(long, default_value = "")]
         body: String,
         /// Файл с подробностями.
         #[arg(long = "ref")]
         reference: Option<PathBuf>,
+        /// Карточка, о которой событие.
         #[arg(long)]
         card: Option<String>,
+        /// id события, к которому это относится.
         #[arg(long)]
         reply_to: Option<i64>,
         /// Отправитель ждёт ответа и не работает.
         #[arg(long)]
         blocking: bool,
     },
-    /// Отозвать своё событие.
-    Cancel { id: i64 },
-    /// Опубликовать решение пользователя; --from — оркестратор, который его получил.
-    Decision {
+    /// Отозвать своё событие; чужое — отказ.
+    Cancel {
+        id: i64,
+        /// Свой адрес: orch:<board>/<epic>, agent:<board>/<card>, train:<board>/<n>.
         #[arg(long)]
         from: String,
+    },
+    /// Опубликовать решение пользователя; --from — оркестратор, который его получил.
+    Decision {
+        /// Адрес оркестратора.
+        #[arg(long)]
+        from: String,
+        /// epic:<board>/<epic>; при --scope board — board:<board>.
         #[arg(long)]
         channel: String,
+        /// Карточки, агенты которых получат решение.
         #[arg(long, num_args = 1.., required = true)]
         cards: Vec<String>,
         /// card, epic или board.
         #[arg(long)]
         scope: Scope,
+        /// Текст решения до 2 КБ.
         #[arg(long)]
         body: String,
     },
@@ -134,15 +172,19 @@ enum Cmd {
     Show { id: i64 },
     /// Очереди получателей, только чтение.
     Feed {
+        /// Получатель.
         #[arg(long)]
         addr: Option<String>,
+        /// Отправитель.
         #[arg(long)]
         from: Option<String>,
         /// new, taken, done или cancelled.
         #[arg(long)]
         state: Option<DeliveryState>,
+        /// epic:<board>/<epic>, board:<board> или direct:<адрес>.
         #[arg(long)]
         channel: Option<String>,
+        /// Карточка: <имя> или <board>/<имя>.
         #[arg(long)]
         card: Option<String>,
     },
@@ -153,13 +195,16 @@ enum Cmd {
     },
     /// Участники, last_seen, открыт ли wait.
     Who {
+        /// Только участники канала.
         #[arg(long)]
         channel: Option<String>,
     },
     /// Хронология; имя карточки или эпика можно уточнить: <board>/<имя>.
     Log {
+        /// События карточки.
         #[arg(long)]
         card: Option<String>,
+        /// События эпика.
         #[arg(long)]
         epic: Option<String>,
         /// История блокировок ресурса; в --card и --epic блокировок нет.
@@ -170,13 +215,17 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum ChannelAction {
+    /// Открыть epic:<board>/<epic>.
     Open { channel: String },
+    /// Закрыть: новых событий не будет, ответы на открытые проходят.
     Close { channel: String },
 }
 
 #[derive(Args)]
 struct Held {
+    /// Имя ресурса, например repo:relayd/main.
     resource: String,
+    /// Свой адрес.
     #[arg(long)]
     holder: String,
 }
@@ -190,6 +239,7 @@ enum LockAction {
         /// Ждать выдачи (под run_in_background).
         #[arg(long)]
         wait: bool,
+        /// Срок, например 10m; по умолчанию — срок демона (30m).
         #[arg(long, value_parser = duration::parse)]
         lease: Option<Duration>,
         #[arg(long, env = "RELAY_RECONNECT_FOR", value_parser = duration::parse, default_value = "10m", hide = true)]
@@ -204,12 +254,12 @@ enum LockAction {
     Renew {
         #[command(flatten)]
         held: Held,
+        /// Новый срок от сейчас; без него — прежний.
         #[arg(long, value_parser = duration::parse)]
         lease: Option<Duration>,
     },
-    Status {
-        resource: String,
-    },
+    /// Держатель и очередь.
+    Status { resource: String },
 }
 
 /// Ошибка до демона (доска, путь) или от него.
@@ -350,6 +400,9 @@ fn run(cli: Cli) -> Outcome {
     // сам — остановка может быть намеренной (обновление, systemd).
     daemon::ensure(&ctx.client)?;
     match cli.cmd {
+        Cmd::Boards => ctx.call("/boards", &BoardsRequest {}, |all: &Vec<Board>| {
+            output::boards(all)
+        }),
         Cmd::Channel { action } => {
             let (channel, open) = match action {
                 ChannelAction::Open { channel } => (channel, true),
@@ -462,7 +515,12 @@ fn run(cli: Cli) -> Outcome {
             };
             ctx.call("/send", &request, |p: &Published| output::published(p))
         }
-        Cmd::Cancel { id } => ctx.call("/cancel", &IdRequest { id }, |d: &Done| d.message.clone()),
+        Cmd::Cancel { id, from } => {
+            let from = ctx.boards.addr(&from)?;
+            ctx.call("/cancel", &CancelRequest { id, from }, |d: &Done| {
+                d.message.clone()
+            })
+        }
         Cmd::Decision {
             from,
             channel,
@@ -528,7 +586,7 @@ fn run(cli: Cli) -> Outcome {
 }
 
 fn lock(ctx: &Ctx, action: LockAction) -> Outcome {
-    let (route, held, lease) = match action {
+    let (held, lease, release) = match action {
         LockAction::Acquire {
             held,
             wait,
@@ -555,13 +613,18 @@ fn lock(ctx: &Ctx, action: LockAction) -> Outcome {
             let request = ResourceRequest { resource };
             return ctx.call("/lock/status", &request, |s: &LockStatus| output::lock(s));
         }
-        LockAction::Release { held } => ("/lock/release", held, None),
-        LockAction::Renew { held, lease } => ("/lock/renew", held, lease),
+        LockAction::Release { held } => (held, None, true),
+        LockAction::Renew { held, lease } => (held, lease, false),
     };
     let request = LockRequest {
         resource: held.resource,
         holder: ctx.boards.addr(&held.holder)?,
         lease_ms: millis(lease),
     };
-    ctx.call(route, &request, |s: &LockStatus| output::lock(s))
+    if release {
+        return ctx.call("/lock/release", &request, |s: &LockStatus| {
+            output::released(&held.holder, s)
+        });
+    }
+    ctx.call("/lock/renew", &request, |s: &LockStatus| output::lock(s))
 }

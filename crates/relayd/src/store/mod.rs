@@ -10,7 +10,9 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
-use relay_core::api::{ApiError, BoardRef, ErrorKind, Kind, Scope, ambiguous_title};
+use relay_core::api::{
+    self, ApiError, BoardRef, ErrorKind, Kind, Scope, ambiguous_title, is_board_number,
+};
 use relay_core::{Addr, Channel, Role};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
@@ -111,6 +113,8 @@ pub struct Card {
 }
 
 pub struct Board {
+    /// Как в адресах: число текстом.
+    pub id: String,
     pub reference: BoardRef,
     pub seq: i64,
 }
@@ -177,77 +181,112 @@ impl Store {
         Ok(())
     }
 
-    /// Запомнить доску и открыть её канал: `board:` существует с первого обращения.
+    /// Запомнить доску и открыть её канал: `board:` существует с первого обращения. Ответ — `id`.
     /// Курсор прежнего `kanband` остаётся: закрытия карточек, ещё не прочитанные потоком доски,
     /// не теряются при смене `title`.
-    pub fn register_board(&mut self, r: &BoardRef, seq: i64) -> Result<()> {
+    pub fn register_board(&mut self, r: &BoardRef, seq: i64) -> Result<String> {
         let tx = self.conn.transaction()?;
-        tx.execute(
-            "INSERT INTO boards (board_id, title, config, socket, seq) VALUES (?1, ?2, ?3, ?4, ?5)
+        let id: i64 = tx.query_row(
+            "INSERT INTO boards (board_id, title, folder, config, socket, seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (board_id) DO UPDATE SET
-               title = excluded.title, config = excluded.config, socket = excluded.socket,
+               title = excluded.title, folder = excluded.folder, config = excluded.config,
+               socket = excluded.socket,
                seq = CASE WHEN config = excluded.config AND socket = excluded.socket
-                 THEN seq ELSE excluded.seq END",
+                 THEN seq ELSE excluded.seq END
+             RETURNING id",
             params![
                 r.board_id,
                 r.title,
+                r.folder.to_string_lossy(),
                 r.config.to_string_lossy(),
                 r.socket.to_string_lossy(),
                 seq
             ],
+            |row| row.get(0),
         )?;
         tx.execute(
             "INSERT INTO channels (name, board, state) VALUES (?1, ?2, 'open')
              ON CONFLICT (name) DO NOTHING",
-            [&format!("board:{}", r.board_id), &r.board_id],
+            params![format!("board:{id}"), id],
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(id.to_string())
     }
 
-    pub fn board(&self, board_id: &str) -> Result<Option<Board>> {
+    /// Доска по `id`.
+    pub fn board(&self, id: &str) -> Result<Option<Board>> {
+        self.board_where("id", id)
+    }
+
+    /// Доска по ключу `kanband`.
+    pub fn board_by_key(&self, board_id: &str) -> Result<Option<Board>> {
+        self.board_where("board_id", board_id)
+    }
+
+    fn board_where(&self, column: &str, value: &str) -> Result<Option<Board>> {
+        let sql = format!(
+            "SELECT id, board_id, title, folder, config, socket, seq FROM boards
+             WHERE {column} = ?1"
+        );
         Ok(self
             .conn
-            .query_row(
-                "SELECT board_id, title, config, socket, seq FROM boards WHERE board_id = ?1",
-                [board_id],
-                |r| {
-                    Ok(Board {
-                        reference: BoardRef {
-                            board_id: r.get(0)?,
-                            title: r.get(1)?,
-                            config: r.get::<_, String>(2)?.into(),
-                            socket: r.get::<_, String>(3)?.into(),
-                        },
-                        seq: r.get(4)?,
-                    })
-                },
-            )
+            .query_row(&sql, [value], |r| {
+                Ok(Board {
+                    id: r.get::<_, i64>(0)?.to_string(),
+                    reference: BoardRef {
+                        board_id: r.get(1)?,
+                        title: r.get(2)?,
+                        folder: r.get::<_, String>(3)?.into(),
+                        config: r.get::<_, String>(4)?.into(),
+                        socket: r.get::<_, String>(5)?.into(),
+                    },
+                    seq: r.get(6)?,
+                })
+            })
             .optional()?)
     }
 
-    /// `board_id` доски, названной по `board_id` или `title`.
-    pub fn board_id(&self, name: &str) -> Result<String> {
+    /// `id` доски, названной по `id`, `title` или `board_id`.
+    pub fn resolve_board(&self, name: &str) -> Result<String> {
+        if is_board_number(name) {
+            return match self.board(name)? {
+                Some(board) => Ok(board.id),
+                None => reject(format!("доски с id {name} нет: relay boards")),
+            };
+        }
         let mut stmt = self.conn.prepare_cached(
-            "SELECT board_id FROM boards WHERE board_id = ?1 OR title = ?1
-             ORDER BY board_id <> ?1, board_id",
+            "SELECT id, board_id = ?1 FROM boards WHERE board_id = ?1 OR title = ?1
+             ORDER BY board_id <> ?1, id",
         )?;
-        let mut found: Vec<String> = stmt
-            .query_map([name], |r| r.get(0))?
+        let found: Vec<(i64, bool)> = stmt
+            .query_map([name], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        match found.len() {
-            0 => reject(format!(
+        match found[..] {
+            [] => reject(format!(
                 "доска '{name}' неизвестна: первый join или channel open — из папки проекта"
             )),
-            n if n == 1 || found[0] == name => Ok(found.swap_remove(0)),
-            _ => reject(ambiguous_title(name, &found)),
+            [(id, _)] | [(id, true), ..] => Ok(id.to_string()),
+            _ => {
+                let ids: Vec<String> = found.iter().map(|(id, _)| id.to_string()).collect();
+                reject(ambiguous_title(name, "id", &ids))
+            }
         }
     }
 
-    pub fn board_ids(&self) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare("SELECT board_id FROM boards")?;
-        let ids = stmt.query_map([], |r| r.get(0))?;
-        Ok(ids.collect::<rusqlite::Result<_>>()?)
+    pub fn boards(&self) -> Result<Vec<api::Board>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, board_id, title, folder FROM boards ORDER BY id")?;
+        let boards = stmt.query_map([], |r| {
+            Ok(api::Board {
+                id: r.get(0)?,
+                board_id: r.get(1)?,
+                title: r.get(2)?,
+                folder: r.get::<_, String>(3)?.into(),
+            })
+        })?;
+        Ok(boards.collect::<rusqlite::Result<_>>()?)
     }
 
     /// События `kanband` до `seq` обработаны; `closed` — карточки и время их закрытия.
@@ -281,7 +320,7 @@ impl Store {
             )?;
         }
         tx.execute(
-            "UPDATE boards SET seq = ?1 WHERE board_id = ?2",
+            "UPDATE boards SET seq = ?1 WHERE id = ?2",
             params![seq, board],
         )?;
         tx.commit()?;
@@ -319,6 +358,13 @@ impl Store {
         let tx = self.conn.transaction()?;
         let name = addr.to_string();
         let card = (addr.role == Role::Agent).then_some(addr.name.as_str());
+        let was_absent: Option<bool> = tx
+            .query_row(
+                "SELECT absent_since IS NOT NULL FROM participants WHERE addr = ?1",
+                [&name],
+                |r| r.get(0),
+            )
+            .optional()?;
         tx.execute(
             "INSERT INTO participants (addr, role, board, epic, card, session, state, last_seen)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'joined', ?7)
@@ -346,7 +392,11 @@ impl Store {
             Some(s) => format!("вошёл, сессия {s}"),
             None => "вошёл".to_owned(),
         };
-        presence(&tx, &member(&tx, &name)?, &subject, now)?;
+        let who = member(&tx, &name)?;
+        if was_absent == Some(true) {
+            presence(&tx, &who, "вернулся", now)?;
+        }
+        presence(&tx, &who, &subject, now)?;
         tx.commit()?;
         Ok(())
     }
@@ -396,7 +446,7 @@ fn touch(tx: &Transaction<'_>, addr: &str, now: i64) -> Result<()> {
 fn member(conn: &Connection, addr: &str) -> Result<Member> {
     let found = conn
         .prepare_cached(
-            "SELECT addr, board, epic, card, state = 'joined', absent_since IS NOT NULL
+            "SELECT addr, CAST(board AS TEXT), epic, card, state = 'joined', absent_since IS NOT NULL
              FROM participants WHERE addr = ?1",
         )?
         .query_row([addr], |r| {
@@ -544,14 +594,14 @@ mod tests {
         store
             .conn
             .execute_batch(
-                "INSERT INTO boards VALUES ('b', NULL, '/c', '/s', 0);
+                "INSERT INTO boards VALUES (1, 'b', NULL, '/f', '/c', '/s', 0);
                  INSERT INTO participants (addr, role, board, state, last_seen)
-                   VALUES ('orch:b/X', 'orch', 'b', 'joined', 0);
+                   VALUES ('orch:1/X', 'orch', 1, 'joined', 0);
                  INSERT INTO events (created_at, channel, board, from_addr, kind, subject, body, blocking)
-                   VALUES (0, 'epic:b/X', 'b', 'agent:b/c', 'report', 's', '', 0),
-                          (0, 'epic:b/X', 'b', 'agent:b/c', 'report', 's', '', 0);
+                   VALUES (0, 'epic:1/X', 1, 'agent:1/c', 'report', 's', '', 0),
+                          (0, 'epic:1/X', 1, 'agent:1/c', 'report', 's', '', 0);
                  INSERT INTO deliveries (event_id, recipient, state, taken_at)
-                   VALUES (1, 'orch:b/X', 'taken', 1), (2, 'orch:b/X', 'new', NULL);",
+                   VALUES (1, 'orch:1/X', 'taken', 1), (2, 'orch:1/X', 'new', NULL);",
             )
             .unwrap();
         (dir, store)
@@ -580,7 +630,7 @@ mod tests {
             .conn
             .query_row(
                 "EXPLAIN QUERY PLAN SELECT e.id FROM deliveries d JOIN events e ON e.id = d.event_id
-                 WHERE d.recipient = 'orch:b/X' AND d.state = 'new'",
+                 WHERE d.recipient = 'orch:1/X' AND d.state = 'new'",
                 [],
                 |r| r.get(3),
             )

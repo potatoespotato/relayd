@@ -19,9 +19,9 @@ pub use stubs::{TITLE, until};
 pub const MIN: Duration = Duration::from_secs(60);
 pub const DAY: Duration = Duration::from_secs(86_400);
 
-pub const ORCH: &str = "orch:b/X";
-pub const A1: &str = "agent:b/c-1";
-pub const A2: &str = "agent:b/c-2";
+pub const ORCH: &str = "orch:1/X";
+pub const A1: &str = "agent:1/c-1";
+pub const A2: &str = "agent:1/c-2";
 
 struct Daemon {
     app: Arc<App>,
@@ -195,7 +195,9 @@ impl World {
     /// Прошло `by`, демон сделал проход по времени.
     pub fn pass(&self, by: Duration) {
         self.app().clock.advance(by);
-        self.app().sweep().unwrap();
+        for shown in self.app().sweep().unwrap() {
+            shown.join().unwrap();
+        }
     }
 
     pub fn notices(&self) -> Vec<String> {
@@ -274,7 +276,7 @@ impl World {
     pub fn send(&self, from: &str, kind: &str, subject: &str, extra: &[&str]) -> i64 {
         let mut args = vec!["send", "--from", from, "--kind", kind, "--subject", subject];
         if !extra.contains(&"--channel") {
-            args.extend(["--channel", "epic:b/X"]);
+            args.extend(["--channel", "epic:1/X"]);
         }
         args.extend(extra);
         self.json(&args)["id"].as_i64().unwrap()

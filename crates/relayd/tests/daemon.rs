@@ -36,6 +36,7 @@ fn open_epic(client: &Client, kanband: &Kanband) {
     let board = Some(BoardRef {
         board_id: BOARD_ID.into(),
         title: Some(TITLE.into()),
+        folder: kanband.config.parent().unwrap().into(),
         config: kanband.config.clone(),
         socket: kanband.socket.clone(),
     });
@@ -71,8 +72,8 @@ fn report(client: &Client) -> i64 {
         .call(
             "/send",
             &SendRequest {
-                from: "agent:b/c-1".into(),
-                channel: "epic:b/X".into(),
+                from: "agent:1/c-1".into(),
+                channel: "epic:1/X".into(),
                 to: None,
                 kind: Kind::Report,
                 subject: "готово".into(),
@@ -84,7 +85,7 @@ fn report(client: &Client) -> i64 {
             },
         )
         .unwrap();
-    assert_eq!(sent.recipients, ["orch:b/X"]);
+    assert_eq!(sent.recipients, ["orch:1/X"]);
     sent.id
 }
 
@@ -139,13 +140,13 @@ fn queue_and_open_item_survive_a_crash() {
     let (mut child, client) = start(dir.path(), &[]);
     open_epic(&client, &kanband);
     let (first, second) = (report(&client), report(&client));
-    let taken = next(&client, "orch:b/X").unwrap();
+    let taken = next(&client, "orch:1/X").unwrap();
     assert_eq!(taken.item.unwrap().event.id, first);
     signal(&child, "-KILL");
     child.wait().unwrap();
 
     let (mut child, client) = start(dir.path(), &[]);
-    let Err(ClientError::Api(refused)) = next(&client, "orch:b/X") else {
+    let Err(ClientError::Api(refused)) = next(&client, "orch:1/X") else {
         panic!("открытый элемент должен дать отказ");
     };
     assert_eq!(refused.open, Some(first));
@@ -172,9 +173,54 @@ fn sweeper_runs_in_the_daemon() {
     let lines = notices(dir.path());
     assert_eq!(lines.len(), 1);
     assert!(
-        lines[0].starts_with("orch:b/X отсутствует | входящих: 1, из них blocking: 0"),
+        lines[0].starts_with("orch:1/X отсутствует | входящих: 1, из них blocking: 0"),
         "{lines:?}"
     );
     signal(&child, "-TERM");
     child.wait().unwrap();
+}
+
+#[test]
+fn hung_notification_stops_neither_the_sweeper_nor_the_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let kanband = Kanband::start(dir.path(), &[("c-1", Some("X"))]);
+    let hung = dir.path().join("hung");
+    std::fs::write(
+        &hung,
+        "#!/bin/sh\necho \"$1\" >> \"$0.log\"\nexec sleep 30\n",
+    )
+    .unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&hung, mode).unwrap();
+    let hung = hung.to_str().unwrap();
+    let extra = ["--absent-after", "50ms", "--sweep-every", "10ms"];
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_relayd"));
+    cmd.arg("--socket")
+        .arg(dir.path().join("run/relay.sock"))
+        .arg("--db")
+        .arg(dir.path().join("state/relay.db"))
+        .args(["--notify-command", hung])
+        .args(extra)
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().unwrap();
+    let client = Client::new(dir.path().join("run/relay.sock"));
+    until("relayd отвечает", || client.is_up());
+    open_epic(&client, &kanband);
+    report(&client);
+    let shown = || std::fs::read_to_string(format!("{hung}.log")).unwrap_or_default();
+    until(
+        "первое уведомление запущено",
+        || shown().lines().count() == 1,
+    );
+    // Возврат и новое отсутствие: второе уведомление возможно, только если проходы идут.
+    next(&client, "orch:1/X").unwrap();
+    report(&client);
+    until(
+        "второе уведомление при зависшем первом",
+        || shown().lines().count() == 2,
+    );
+    let asked = std::time::Instant::now();
+    signal(&child, "-TERM");
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    assert!(asked.elapsed() < std::time::Duration::from_secs(5));
 }

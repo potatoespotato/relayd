@@ -131,7 +131,7 @@ async fn sweeper(app: Arc<App>, every: Duration) {
         ticks.tick().await;
         let app = app.clone();
         match tokio::task::spawn_blocking(move || app.sweep()).await {
-            Ok(Ok(())) => {}
+            Ok(Ok(_)) => {}
             Ok(Err(e)) => eprintln!("relayd: проход по времени: {e}"),
             Err(e) => eprintln!("relayd: проход по времени: {e}"),
         }

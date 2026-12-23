@@ -187,9 +187,9 @@ fn a06_ack_is_refused_where_an_answer_is_due() {
 fn a07_epics_are_isolated_and_board_reaches_all_orchestrators() {
     let w = World::epic_x();
     w.ok(&["channel", "open", "epic:b/Y"]);
-    w.ok(&["join", "orch:b/Y", "--role", "orch"]);
-    w.ok(&["join", "agent:b/d-1", "--role", "agent"]);
-    w.ok(&["join", "train:b/1", "--role", "train"]);
+    w.ok(&["join", "orch:1/Y", "--role", "orch"]);
+    w.ok(&["join", "agent:1/d-1", "--role", "agent"]);
+    w.ok(&["join", "train:1/1", "--role", "train"]);
 
     let report = w.send(A1, "report", "по X", &[]);
     let decided = w.json(&[
@@ -197,7 +197,7 @@ fn a07_epics_are_isolated_and_board_reaches_all_orchestrators() {
         "--from",
         ORCH,
         "--channel",
-        "epic:b/X",
+        "epic:1/X",
         "--cards",
         "c-1",
         "--scope",
@@ -206,19 +206,19 @@ fn a07_epics_are_isolated_and_board_reaches_all_orchestrators() {
         "делаем так",
     ]);
     assert_eq!(decided["recipients"], serde_json::json!([A1]));
-    assert_eq!(w.queue("orch:b/Y"), []);
-    assert_eq!(w.queue("agent:b/d-1"), []);
+    assert_eq!(w.queue("orch:1/Y"), []);
+    assert_eq!(w.queue("agent:1/d-1"), []);
     assert_eq!(w.queue(A2), []);
 
     let start = w.send(
-        "train:b/1",
+        "train:1/1",
         "notice",
         "старт трейна",
-        &["--channel", "board:b"],
+        &["--channel", "board:1"],
     );
-    assert_eq!(w.queue("orch:b/Y"), [(start, "new".into())]);
-    assert_eq!(w.queue("agent:b/d-1"), []);
-    assert_eq!(w.queue("train:b/1"), []);
+    assert_eq!(w.queue("orch:1/Y"), [(start, "new".into())]);
+    assert_eq!(w.queue("agent:1/d-1"), []);
+    assert_eq!(w.queue("train:1/1"), []);
     let expected = [report, start].map(|id| (id, "new".to_owned()));
     assert_eq!(w.queue(ORCH), expected);
 }
@@ -245,7 +245,7 @@ fn blocking_question(w: &World) -> String {
     assert_eq!(answer["reply_to"], question);
     assert_eq!(answer["from"], ORCH);
     assert_eq!(answer["to"], A1);
-    assert_eq!(answer["channel"], "epic:b/X");
+    assert_eq!(answer["channel"], "epic:1/X");
     assert_eq!(answer["body"], "вот так");
     w.ok(&["ack", A1, &answer["id"].to_string()]);
     line
@@ -260,20 +260,20 @@ fn a08_blocking_question_wakes_the_agent_with_the_answer() {
 #[test]
 fn a09_second_train_waits_for_the_lock() {
     let w = World::epic_x();
-    for train in ["train:b/1", "train:b/2"] {
+    for train in ["train:1/1", "train:1/2"] {
         w.ok(&["join", train, "--role", "train"]);
     }
-    w.ok(&["lock", "acquire", QA, "--holder", "train:b/1", "--wait"]);
-    let mut second = w.background(&["lock", "acquire", QA, "--holder", "train:b/2", "--wait"]);
+    w.ok(&["lock", "acquire", QA, "--holder", "train:1/1", "--wait"]);
+    let mut second = w.background(&["lock", "acquire", QA, "--holder", "train:1/2", "--wait"]);
     until("второй трейн в очереди", || {
-        w.json(&["lock", "status", QA])["queue"] == serde_json::json!(["train:b/2"])
+        w.json(&["lock", "status", QA])["queue"] == serde_json::json!(["train:1/2"])
     });
     assert!(second.is_running());
-    w.ok(&["lock", "release", QA, "--holder", "train:b/1"]);
+    w.ok(&["lock", "release", QA, "--holder", "train:1/1"]);
     let (code, out) = second.finish();
     assert_eq!(code, 0);
     assert!(
-        out.starts_with(&format!("выдана: {QA} держит train:b/2 до ")),
+        out.starts_with(&format!("выдана: {QA} держит train:1/2 до ")),
         "{out}"
     );
     // Сигнал — выход команды; ни трейнам, ни оркестратору писем нет.
@@ -283,8 +283,8 @@ fn a09_second_train_waits_for_the_lock() {
 #[test]
 fn a10_train_result_reaches_the_orchestrator_of_the_epic() {
     let w = World::epic_x();
-    w.ok(&["join", "train:b/1", "--role", "train"]);
-    let id = w.send("train:b/1", "notice", "c-1 влита", &["--card", "c-1"]);
+    w.ok(&["join", "train:1/1", "--role", "train"]);
+    let id = w.send("train:1/1", "notice", "c-1 влита", &["--card", "c-1"]);
     let item = w.next(ORCH);
     assert_eq!(item["id"], id);
     assert_eq!(
@@ -305,7 +305,7 @@ fn a11_missing_orchestrator_is_reported_once_per_absence() {
     w.pass(MIN * 29);
     assert_eq!(w.notices(), [] as [&str; 0]);
     w.pass(MIN * 2);
-    let first = "orch:b/X отсутствует | входящих: 1, из них blocking: 0; молчит 31m";
+    let first = "orch:1/X отсутствует | входящих: 1, из них blocking: 0; молчит 31m";
     assert_eq!(w.notices(), [first]);
     w.pass(MIN * 120);
     assert_eq!(w.notices(), [first], "повтора до возвращения нет");
@@ -371,21 +371,21 @@ fn a13_silent_agent_shows_up_as_stale() {
 #[test]
 fn a14_lost_lease_passes_the_lock_on() {
     let w = World::epic_x();
-    for train in ["train:b/1", "train:b/2"] {
+    for train in ["train:1/1", "train:1/2"] {
         w.ok(&["join", train, "--role", "train"]);
     }
-    w.ok(&["lock", "acquire", QA, "--holder", "train:b/1"]);
-    let second = w.background(&["lock", "acquire", QA, "--holder", "train:b/2", "--wait"]);
+    w.ok(&["lock", "acquire", QA, "--holder", "train:1/1"]);
+    let second = w.background(&["lock", "acquire", QA, "--holder", "train:1/2", "--wait"]);
     until("второй трейн в очереди", || {
-        w.json(&["lock", "status", QA])["queue"] == serde_json::json!(["train:b/2"])
+        w.json(&["lock", "status", QA])["queue"] == serde_json::json!(["train:1/2"])
     });
     w.pass(MIN * 31);
     assert_eq!(second.finish().0, 0);
-    assert_eq!(w.json(&["lock", "status", QA])["holder"], "train:b/2");
-    let lost = w.next("train:b/1");
+    assert_eq!(w.json(&["lock", "status", QA])["holder"], "train:1/2");
+    let lost = w.next("train:1/1");
     assert_eq!(lost["kind"], "lock");
     assert_eq!(lost["subject"], format!("утрачена по lease: {QA}"));
-    let (code, _) = w.fails(&["lock", "renew", QA, "--holder", "train:b/1"]);
+    let (code, _) = w.fails(&["lock", "renew", QA, "--holder", "train:1/1"]);
     assert_eq!(code, 2);
 }
 
@@ -461,7 +461,7 @@ fn a17_long_body_is_refused() {
             "--from",
             A1,
             "--channel",
-            "epic:b/X",
+            "epic:1/X",
             "--kind",
             "report",
             "--subject",
@@ -486,7 +486,7 @@ fn a18_unknown_card_is_refused() {
         "--from",
         A1,
         "--channel",
-        "epic:b/X",
+        "epic:1/X",
         "--kind",
         "report",
         "--subject",
@@ -501,7 +501,7 @@ fn a18_unknown_card_is_refused() {
         "--from",
         ORCH,
         "--channel",
-        "epic:b/X",
+        "epic:1/X",
         "--cards",
         "c-1",
         "ghost",
@@ -532,8 +532,8 @@ fn a19_done_and_divergence_cancel_open_items() {
     assert_eq!(w.state(other, ORCH), "new");
 
     // Итог трейна после закрытия карточки доходит.
-    w.ok(&["join", "train:b/1", "--role", "train"]);
-    let result = w.send("train:b/1", "notice", "c-1 влита", &["--card", "c-1"]);
+    w.ok(&["join", "train:1/1", "--role", "train"]);
+    let result = w.send("train:1/1", "notice", "c-1 влита", &["--card", "c-1"]);
     w.kanband.close_card("c-2", "divergence");
     until("входящие c-2 отменены", || {
         w.state(other, ORCH) == "cancelled"
@@ -591,10 +591,10 @@ fn a20_old_events_go_open_ones_stay() {
 fn a21_epic_log_restores_the_history() {
     let w = World::epic_x();
     w.ok(&["channel", "open", "epic:b/Y"]);
-    w.ok(&["join", "orch:b/Y", "--role", "orch"]);
+    w.ok(&["join", "orch:1/Y", "--role", "orch"]);
     // Трейн в канале эпика, но не участник эпика: его присутствие в хронологию не входит.
-    let train = ["join", "train:b/1", "--role", "train"];
-    w.ok(&[&train[..], &["--channel", "epic:b/X"]].concat());
+    let train = ["join", "train:1/1", "--role", "train"];
+    w.ok(&[&train[..], &["--channel", "epic:1/X"]].concat());
     let question = w.send(
         A1,
         "question",
@@ -607,7 +607,7 @@ fn a21_epic_log_restores_the_history() {
         "--from",
         ORCH,
         "--channel",
-        "epic:b/X",
+        "epic:1/X",
         "--cards",
         "c-1",
         "c-2",
@@ -621,10 +621,10 @@ fn a21_epic_log_restores_the_history() {
     w.ok(&["lock", "acquire", QA, "--holder", A1]);
     w.ok(&["lock", "release", QA, "--holder", A1]);
     // Чужой эпик в выборку не попадает.
-    let foreign = w.send(ORCH, "notice", "чужое", &["--channel", "direct:orch:b/Y"]);
-    assert_eq!(w.next_id("orch:b/Y"), foreign);
-    w.ok(&["ack", "orch:b/Y", &foreign.to_string()]);
-    let _others_are_here = w.wait(&["orch:b/Y"]);
+    let foreign = w.send(ORCH, "notice", "чужое", &["--channel", "direct:orch:1/Y"]);
+    assert_eq!(w.next_id("orch:1/Y"), foreign);
+    w.ok(&["ack", "orch:1/Y", &foreign.to_string()]);
+    let _others_are_here = w.wait(&["orch:1/Y"]);
     w.pass(MIN * 31);
     w.next(A1);
 
@@ -647,16 +647,16 @@ fn a21_epic_log_restores_the_history() {
     assert_eq!(
         lines,
         [
-            "presence orch:b/X: вошёл",
-            "presence agent:b/c-1: вошёл",
-            "presence agent:b/c-2: вошёл",
-            "question agent:b/c-1: формат?",
-            "decision orch:b/X: JSON",
-            "answer orch:b/X: re: формат?",
-            "presence agent:b/c-1: отсутствует: без wait и команд 31m",
-            "presence agent:b/c-2: отсутствует: без wait и команд 31m",
-            "presence orch:b/X: отсутствует: без wait и команд 31m",
-            "presence agent:b/c-1: вернулся",
+            "presence orch:1/X: вошёл",
+            "presence agent:1/c-1: вошёл",
+            "presence agent:1/c-2: вошёл",
+            "question agent:1/c-1: формат?",
+            "decision orch:1/X: JSON",
+            "answer orch:1/X: re: формат?",
+            "presence agent:1/c-1: отсутствует: без wait и команд 31m",
+            "presence agent:1/c-2: отсутствует: без wait и команд 31m",
+            "presence orch:1/X: отсутствует: без wait и команд 31m",
+            "presence agent:1/c-1: вернулся",
         ]
     );
     assert_eq!(log[3]["body"], "JSON или YAML");
@@ -704,7 +704,7 @@ fn a22_lock_not_granted_is_exit_2_and_resource_has_a_history() {
             ("освобождена: repo:back/qa", A1),
             ("выдана: repo:back/qa", A2),
             ("утрачена по lease: repo:back/qa", A2),
-            ("выдана: repo:back/qa", "train:other/1"),
+            ("выдана: repo:back/qa", "train:2/1"),
         ]
     );
 }
@@ -719,7 +719,7 @@ fn a23_decision_goes_to_the_named_agents_not_to_its_publisher() {
             "--from",
             from,
             "--channel",
-            "epic:b/X",
+            "epic:1/X",
             "--cards",
             "c-1",
             "--scope",
@@ -756,14 +756,14 @@ fn a23_decision_goes_to_the_named_agents_not_to_its_publisher() {
 }
 
 #[test]
-fn a24_title_and_board_id_are_one_board() {
+fn a24_id_title_and_board_id_are_one_board() {
     let w = World::epic_x();
     let titled = format!("orch:{TITLE}/X");
     let joined = w.json(&["join", &titled, "--role", "orch", "--session", "s2"]);
     assert_eq!(joined["addr"], ORCH);
     assert_eq!(
         joined["channels"],
-        serde_json::json!(["epic:b/X", "board:b"])
+        serde_json::json!(["epic:1/X", "board:1"])
     );
     let channel = format!("epic:{TITLE}/X");
     let agent = format!("agent:{TITLE}/c-1");
@@ -787,19 +787,24 @@ fn a24_title_and_board_id_are_one_board() {
     w.ok(&["channel", "open", &channel]);
     assert_eq!(
         w.json(&["join", &titled, "--role", "orch"])["addr"],
-        "orch:b2/X"
+        "orch:2/X"
     );
     w.kanband.show_boards(&[]);
     let (code, error) = w.fails(&["next", &titled]);
     assert_eq!(code, 2);
-    let expected = format!("досок с title '{TITLE}' несколько, укажи board_id: b, b2");
-    assert_eq!(error["error"], expected);
+    let ambiguous = |hint: &str| format!("досок с title '{TITLE}' несколько, укажи {hint}");
+    assert_eq!(error["error"], ambiguous("id: 1, 2"));
     assert_eq!(w.next(ORCH)["empty"], true);
-    assert_eq!(w.next("orch:b2/X")["empty"], true);
+    for second in ["orch:2/X", "orch:b2/X"] {
+        assert_eq!(w.next(second)["empty"], true);
+    }
     // Обе видны от cwd — тот же отказ.
     w.kanband.show_boards(&[("b", TITLE), ("b2", TITLE)]);
     let (code, error) = w.fails(&["next", &titled]);
-    assert_eq!((code, &error["error"]), (2, &Value::from(expected)));
+    assert_eq!(
+        (code, &error["error"]),
+        (2, &Value::from(ambiguous("board_id: b, b2")))
+    );
 }
 
 #[test]

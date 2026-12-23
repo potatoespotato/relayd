@@ -9,8 +9,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::query::{event_columns, event_row, iso, parsed};
 use super::{
-    Card, DAEMON, Env, NewEvent, Result, Store, bad_request, joined, locks, member, ms, not_found,
-    publish, reject, require_open, touch,
+    Card, Env, NewEvent, Result, Store, bad_request, joined, locks, member, ms, not_found, publish,
+    reject, require_open,
 };
 
 /// Длина `subject`, который демон берёт из первой строки решения.
@@ -94,7 +94,7 @@ struct Open {
 fn open_item(tx: &Transaction<'_>, addr: &str, id: i64) -> Result<Open> {
     let found = tx
         .query_row(
-            "SELECT e.kind, e.channel, e.board, e.epic, e.card, e.from_addr, e.subject, d.state
+            "SELECT e.kind, e.channel, CAST(e.board AS TEXT), e.epic, e.card, e.from_addr, e.subject, d.state
              FROM deliveries d JOIN events e ON e.id = d.event_id
              WHERE d.event_id = ?1 AND d.recipient = ?2",
             params![id, addr],
@@ -209,15 +209,11 @@ impl Store {
                 req.scope
             ));
         }
-        let subject: String = req
-            .body
-            .trim()
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .chars()
-            .take(SUBJECT_CHARS)
-            .collect();
+        let line = req.body.trim().lines().next().unwrap_or_default();
+        let subject = match line.char_indices().nth(SUBJECT_CHARS) {
+            Some((end, _)) => format!("{}…", &line[..end]),
+            None => line.to_owned(),
+        };
         check_text(&subject, &req.body)?;
         let tx = self.conn.transaction()?;
         joined(&tx, &req.from)?;
@@ -335,18 +331,18 @@ impl Store {
     }
 
     /// Отправитель отзывает событие; число получателей, у которых оно было не закрыто.
-    pub fn cancel(&mut self, id: i64, now: i64) -> Result<usize> {
+    pub fn cancel(&mut self, id: i64, from: &str, now: i64) -> Result<usize> {
         let tx = self.conn.transaction()?;
-        let from: Option<String> = tx
+        let author: Option<String> = tx
             .query_row("SELECT from_addr FROM events WHERE id = ?1", [id], |r| {
                 r.get(0)
             })
             .optional()?;
-        let Some(from) = from else {
+        let Some(author) = author else {
             return not_found(format!("события #{id} нет"));
         };
-        if from == DAEMON {
-            return reject(format!("#{id} отправил демон: его закрывает получатель"));
+        if author != from {
+            return reject(format!("#{id} отправил {author}: отозвать может только он"));
         }
         let cancelled = tx.execute(
             "UPDATE deliveries SET state = 'cancelled', closed_at = ?1
@@ -356,7 +352,6 @@ impl Store {
         if cancelled == 0 {
             return reject(format!("#{id}: незакрытых входящих нет, отзывать нечего"));
         }
-        touch(&tx, &from, now)?;
         tx.commit()?;
         Ok(cancelled)
     }

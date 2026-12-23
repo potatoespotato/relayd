@@ -65,20 +65,20 @@ fn item_must_be_taken_to_be_closed_and_only_by_its_recipient() {
 fn one_answer_closes_a_broadcast_for_everyone() {
     let w = World::epic_x();
     w.ok(&["channel", "open", "epic:b/Y"]);
-    w.ok(&["join", "orch:b/Y", "--role", "orch"]);
-    w.ok(&["join", "train:b/1", "--role", "train"]);
-    let ask = |subject: &str| w.send("train:b/1", "question", subject, &["--channel", "board:b"]);
+    w.ok(&["join", "orch:1/Y", "--role", "orch"]);
+    w.ok(&["join", "train:1/1", "--role", "train"]);
+    let ask = |subject: &str| w.send("train:1/1", "question", subject, &["--channel", "board:1"]);
     let id = ask("кто держит qa?");
     assert_eq!(w.next_id(ORCH), id);
-    assert_eq!(w.next_id("orch:b/Y"), id);
+    assert_eq!(w.next_id("orch:1/Y"), id);
     let text = id.to_string();
-    w.ok(&["answer", &text, "--from", "orch:b/Y", "--body", "я"]);
+    w.ok(&["answer", &text, "--from", "orch:1/Y", "--body", "я"]);
     assert_eq!(w.state(id, ORCH), "done");
     let late = w.fails(&["answer", &text, "--from", ORCH, "--body", "и я"]);
     assert_eq!(late.0, 2);
     let following = ask("а теперь?");
     assert_eq!(w.next_id(ORCH), following, "закрытое не держит очередь");
-    assert_eq!(w.queue("train:b/1").len(), 1, "ответ один");
+    assert_eq!(w.queue("train:1/1").len(), 1, "ответ один");
 }
 
 #[test]
@@ -87,12 +87,23 @@ fn cancel_frees_a_taken_item() {
     let id = w.send(A1, "question", "q", &["--blocking"]);
     assert_eq!(w.next_id(ORCH), id);
     let text = id.to_string();
-    w.ok(&["cancel", &text]);
+    let foreign = w.fails(&["cancel", &text, "--from", A2]);
+    assert_eq!(foreign.0, 2);
+    assert_eq!(
+        foreign.1["error"],
+        format!("#{id} отправил {A1}: отозвать может только он")
+    );
+    assert_eq!(w.state(id, ORCH), "taken", "чужой cancel ничего не меняет");
+    w.ok(&["cancel", &text, "--from", A1]);
     assert_eq!(w.state(id, ORCH), "cancelled");
     let answer = w.fails(&["answer", &text, "--from", ORCH, "--body", "поздно"]);
     assert_eq!(answer.0, 2);
     assert_eq!(w.next(ORCH)["empty"], true);
-    assert_eq!(w.fails(&["cancel", &text]).0, 2, "отзывать больше нечего");
+    assert_eq!(
+        w.fails(&["cancel", &text, "--from", A1]).0,
+        2,
+        "отзывать больше нечего"
+    );
     w.pass(MIN * 31);
     assert_eq!(w.notices(), [] as [&str; 0], "отозванное ответа не ждёт");
 }
@@ -137,7 +148,7 @@ fn killed_wait_is_not_open_any_more() {
     let w = World::epic_x();
     let wait = w.wait(&[ORCH]);
     w.pass(MIN * 60);
-    let who = w.json(&["who", "--channel", "epic:b/X"]);
+    let who = w.json(&["who", "--channel", "epic:1/X"]);
     let orch = who.as_array().unwrap().iter().find(|p| p["addr"] == ORCH);
     assert_eq!(orch.unwrap()["waiting"], true);
     assert_eq!(orch.unwrap()["absent"], false, "wait открыт — на месте");
@@ -234,7 +245,7 @@ fn leave_frees_locks_and_stops_delivery() {
         "--from",
         A1,
         "--channel",
-        "epic:b/X",
+        "epic:1/X",
         "--kind",
         "notice",
         "--subject",
@@ -255,7 +266,7 @@ fn question_without_a_recipient_is_refused() {
             "--from",
             A1,
             "--channel",
-            "epic:b/X",
+            "epic:1/X",
             "--kind",
             kind,
             "--subject",
@@ -274,13 +285,13 @@ fn closed_channel_takes_answers_only() {
     let w = World::epic_x();
     let id = w.send(A1, "report", "r", &[]);
     assert_eq!(w.next_id(ORCH), id);
-    w.ok(&["channel", "close", "epic:b/X"]);
+    w.ok(&["channel", "close", "epic:1/X"]);
     let args = [
         "send",
         "--from",
         A1,
         "--channel",
-        "epic:b/X",
+        "epic:1/X",
         "--kind",
         "notice",
         "--subject",
@@ -300,7 +311,7 @@ fn board_decision_reaches_the_named_agents() {
         "--from",
         ORCH,
         "--channel",
-        "board:b",
+        "board:1",
         "--cards",
         "c-2",
         "--scope",
@@ -319,7 +330,7 @@ fn board_decision_reaches_the_named_agents() {
         "--from",
         ORCH,
         "--channel",
-        "board:b",
+        "board:1",
         "--cards",
         "c-2",
         "--scope",
@@ -349,7 +360,7 @@ fn next_prints_the_whole_event() {
     );
     let cwd = std::fs::canonicalize(w.dir.path()).unwrap();
     let expected = format!(
-        "#{id} question blocking · {A1} · epic:b/X · card c-1 · ждёт 0s\nформат?\n\nJSON или YAML\n\n\
+        "#{id} question blocking · {A1} · epic:1/X · card c-1 · ждёт 0s\nформат?\n\nJSON или YAML\n\n\
          ref: {}/notes/q.md\n\nqueue: 0 new\n",
         cwd.display()
     );
@@ -374,7 +385,10 @@ fn broken_kanban_does_not_stop_a_known_board() {
         warning.starts_with("warning: /nonexistent/kanban: "),
         "{warning}"
     );
-    assert_eq!(w.fails(&["join", ORCH, "--role", "orch"]).0, 1);
+    assert_eq!(w.fails(&["join", "orch:b/X", "--role", "orch"]).0, 1);
+    // id переводить не нужно: kanban не вызывается.
+    let next = w.relay(&["next", ORCH]);
+    assert_eq!((next.status.code(), next.stderr), (Some(0), vec![]));
 }
 
 #[test]
@@ -382,21 +396,21 @@ fn unknown_epic_and_card_do_not_enter() {
     let w = World::new();
     assert_eq!(w.fails(&["channel", "open", "epic:b/ghost"]).0, 2);
     w.ok(&["channel", "open", "epic:b/X"]);
-    assert_eq!(w.fails(&["join", "agent:b/ghost", "--role", "agent"]).0, 2);
+    assert_eq!(w.fails(&["join", "agent:1/ghost", "--role", "agent"]).0, 2);
     assert_eq!(
-        w.fails(&["join", "agent:b/d-1", "--role", "agent"]).0,
+        w.fails(&["join", "agent:1/d-1", "--role", "agent"]).0,
         1,
-        "epic:b/Y не открыт"
+        "epic:1/Y не открыт"
     );
     w.ok(&[
         "join",
-        "agent:b/free",
+        "agent:1/free",
         "--role",
         "agent",
         "--channel",
-        "epic:b/X",
+        "epic:1/X",
     ]);
-    let who = w.json(&["who", "--channel", "epic:b/X"]);
+    let who = w.json(&["who", "--channel", "epic:1/X"]);
     assert_eq!(who.as_array().unwrap().len(), 1);
 }
 
@@ -406,14 +420,14 @@ fn usage_errors_do_not_look_like_refusals() {
     assert_eq!(w.relay(&["next"]).status.code(), Some(1));
     assert_eq!(w.relay(&["--help"]).status.code(), Some(0));
     assert_eq!(w.fails(&["next", "nobody"]).0, 1);
-    assert_eq!(w.fails(&["next", "agent:b/d-1"]).0, 1, "не вошёл");
+    assert_eq!(w.fails(&["next", "agent:1/d-1"]).0, 1, "не вошёл");
     assert_eq!(w.fails(&["show", "999"]).0, 1);
     let blocking_notice = [
         "send",
         "--from",
         A1,
         "--channel",
-        "epic:b/X",
+        "epic:1/X",
         "--kind",
         "notice",
         "--subject",
@@ -452,5 +466,122 @@ fn daemon_that_cannot_start_is_an_error() {
     assert!(
         message.ends_with(&format!("лог: {}", log.display())),
         "{message}"
+    );
+}
+
+#[test]
+fn boards_are_listed_with_their_ids() {
+    let w = World::new();
+    let empty = w.ok(&["boards"]);
+    assert!(empty.starts_with("досок нет"), "{empty}");
+    w.open_x();
+    w.kanband.show_boards(&[("b2", "1")]);
+    w.ok(&["channel", "open", "epic:b2/X"]);
+    let folder = w.dir.path().display();
+    assert_eq!(
+        w.ok(&["boards"]),
+        format!("1 {TITLE} · b · {folder}\n2 1 · b2 · {folder}\n")
+    );
+    // Число — id, даже если у другой доски такой title.
+    assert_eq!(w.next("orch:1/X")["empty"], true);
+    let unknown = w.fails(&["next", "orch:7/X"]);
+    assert_eq!(unknown.0, 2);
+    assert_eq!(unknown.1["error"], "доски с id 7 нет: relay boards");
+}
+
+#[test]
+fn renamed_board_keeps_its_id() {
+    let w = World::epic_x();
+    w.kanband.show_boards(&[("b", "Renamed")]);
+    let joined = w.json(&["join", "orch:Renamed/X", "--role", "orch"]);
+    assert_eq!(joined["addr"], ORCH);
+    let boards = w.json(&["boards"]);
+    assert_eq!(boards.as_array().unwrap().len(), 1);
+    assert_eq!(boards[0]["title"], "Renamed");
+}
+
+#[test]
+fn agents_talk_to_each_other() {
+    let w = World::epic_x();
+    let id = w.send(A1, "question", "чей файл?", &["--to", A2, "--blocking"]);
+    assert_eq!(w.next(ORCH)["empty"], true, "оркестратору копия не идёт");
+    assert_eq!(w.next_id(A2), id);
+    w.ok(&["answer", &id.to_string(), "--from", A2, "--body", "мой"]);
+    let answer = w.next(A1);
+    assert_eq!(
+        (&answer["from"], &answer["body"]),
+        (&json!(A2), &json!("мой"))
+    );
+    let log = w.json(&["log", "--epic", "1/X"]);
+    let kinds: Vec<&serde_json::Value> =
+        log.as_array().unwrap().iter().map(|e| &e["kind"]).collect();
+    assert!(kinds.contains(&&json!("question")), "в истории эпика есть");
+}
+
+#[test]
+fn repeated_acquire_applies_a_new_lease_only() {
+    let w = World::epic_x();
+    let acquire = |addr: &str, lease: &str| {
+        w.relay(&["lock", "acquire", QA, "--holder", addr, "--lease", lease]);
+        w.json(&["lock", "status", QA])["lease_until"].clone()
+    };
+    let first = acquire(A1, "10m");
+    w.app().clock.advance(MIN);
+    assert_eq!(acquire(A1, "10m"), first, "повтор срок не продлевает");
+    w.relay(&["lock", "acquire", QA, "--holder", A1]);
+    assert_eq!(w.json(&["lock", "status", QA])["lease_until"], first);
+    assert_ne!(acquire(A1, "1h"), first);
+    acquire(A2, "5m");
+    acquire(A2, "2h");
+    let released = w.ok(&["lock", "release", QA, "--holder", A1]);
+    let start = format!("{A1} отпустил {QA}; сейчас: {QA} держит {A2} до ");
+    assert!(released.starts_with(&start), "{released}");
+    w.pass(MIN * 90);
+    assert_eq!(
+        w.json(&["lock", "status", QA])["holder"],
+        A2,
+        "срок из очереди"
+    );
+}
+
+#[test]
+fn join_after_absence_is_logged_as_a_return() {
+    let w = World::epic_x();
+    w.pass(MIN * 31);
+    w.ok(&["join", A1, "--role", "agent"]);
+    let log = w.json(&["log", "--card", "c-1"]);
+    let subjects: Vec<&str> = log
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["subject"].as_str().unwrap())
+        .collect();
+    assert_eq!(subjects[subjects.len() - 2..], ["вернулся", "вошёл"]);
+}
+
+#[test]
+fn decision_text_is_printed_once() {
+    let w = World::epic_x();
+    let body = "д".repeat(150);
+    w.ok(&[
+        "decision",
+        "--from",
+        ORCH,
+        "--channel",
+        "epic:1/X",
+        "--cards",
+        "c-1",
+        "--scope",
+        "card",
+        "--body",
+        &body,
+    ]);
+    let feed = w.json(&["feed", "--addr", A1]);
+    assert_eq!(feed[0]["subject"], format!("{}…", "д".repeat(100)));
+    let shown = w.ok(&["next", A1]);
+    assert_eq!(
+        shown.matches('д').count(),
+        150 + "ждёт".matches('д').count(),
+        "{shown}"
     );
 }

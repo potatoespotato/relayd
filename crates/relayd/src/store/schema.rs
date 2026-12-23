@@ -2,19 +2,23 @@
 
 /// Миграции по порядку; `PRAGMA user_version` = число применённых.
 pub const MIGRATIONS: &[&str] = &[r#"
--- Во всех таблицах доска — board_id, в том числе внутри адресов и имён каналов.
--- title — псевдоним на входе, может повторяться. seq — курсор kanband /events.
+-- Во всех таблицах доска — id, в том числе внутри адресов и имён каналов. board_id — ключ доски
+-- в kanband, title — псевдоним на входе, может повторяться. seq — курсор kanband /events.
+-- AUTOINCREMENT: id удалённой доски не достаётся новой.
 CREATE TABLE boards (
-  board_id TEXT PRIMARY KEY,
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  board_id TEXT NOT NULL UNIQUE,
   title TEXT,
+  folder TEXT NOT NULL,
   config TEXT NOT NULL,
   socket TEXT NOT NULL,
   seq INTEGER NOT NULL
 );
 
+-- Доска приходит текстом из адреса; к числу её приводит affinity колонок board.
 CREATE TABLE channels (
   name TEXT PRIMARY KEY,
-  board TEXT NOT NULL REFERENCES boards(board_id),
+  board INTEGER NOT NULL REFERENCES boards(id),
   epic TEXT,
   state TEXT NOT NULL CHECK (state IN ('open', 'closed'))
 );
@@ -22,7 +26,7 @@ CREATE TABLE channels (
 CREATE TABLE participants (
   addr TEXT PRIMARY KEY,
   role TEXT NOT NULL CHECK (role IN ('orch', 'agent', 'train')),
-  board TEXT NOT NULL REFERENCES boards(board_id),
+  board INTEGER NOT NULL REFERENCES boards(id),
   epic TEXT,
   card TEXT,
   session TEXT,
@@ -49,7 +53,7 @@ CREATE TABLE events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   created_at INTEGER NOT NULL,
   channel TEXT NOT NULL,
-  board TEXT NOT NULL,
+  board INTEGER NOT NULL,
   epic TEXT,
   card TEXT,
   from_addr TEXT NOT NULL,

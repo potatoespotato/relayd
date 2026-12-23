@@ -2,9 +2,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::process::Child;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use relay_core::api::{ApiError, BoardRef, ErrorKind};
 use relay_core::{Addr, Channel};
@@ -15,6 +17,10 @@ use crate::store::{Board, Card, Env, Limits, Notice, Store, StoreError};
 
 /// Пауза перед повтором, если `kanband` не отвечает.
 const KANBAND_RETRY: Duration = Duration::from_secs(1);
+
+/// Дольше команда уведомления не живёт.
+const NOTIFY_TIMEOUT: Duration = Duration::from_secs(10);
+const NOTIFY_POLL: Duration = Duration::from_millis(20);
 
 /// Системное время плюс сдвиг: тест проходит 30 минут и 14 дней без ожидания.
 #[derive(Default)]
@@ -73,7 +79,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl App {
     pub fn open(db: &Path, config: Config, clock: Clock) -> Result<Arc<Self>, StoreError> {
         let store = Store::open(db)?;
-        let boards = store.board_ids()?;
+        let boards = store.boards()?;
         let app = Arc::new(Self {
             store: Mutex::new(store),
             config,
@@ -87,7 +93,7 @@ impl App {
             watched: Mutex::default(),
         });
         for board in boards {
-            app.watch_board(&board);
+            app.watch_board(&board.id.to_string());
         }
         Ok(app)
     }
@@ -202,47 +208,51 @@ impl App {
         }
     }
 
-    /// Доска по `board_id` или `title`. `given` — как её видит `kanban` от папки вызова:
+    /// Доска по `id`, `title` или `board_id`. `given` — как её видит `kanban` от папки вызова:
     /// новую проверить в `kanband`, запомнить, следить за её событиями.
     pub fn board(
         self: &Arc<Self>,
         name: &str,
         given: Option<&BoardRef>,
     ) -> Result<Board, ApiError> {
-        let id = match given {
-            Some(r) if r.board_id == name || r.title.as_deref() == Some(name) => r.board_id.clone(),
-            Some(r) => {
-                let message = format!("доска запроса — {}, в адресе — '{name}'", r.board_id);
-                return Err(bad_request(message));
-            }
-            None => self.read(|store, _| store.board_id(name))?,
+        let Some(reference) = given else {
+            return self.read(|store, _| {
+                let id = store.resolve_board(name)?;
+                let gone = || ApiError::rejected(format!("доска {id} неизвестна"));
+                Ok(store.board(&id)?.ok_or_else(gone)?)
+            });
         };
-        let known = self.read(|store, _| store.board(&id))?;
-        let reference = match (known, given) {
-            (Some(board), None) => return Ok(board),
-            (Some(board), Some(r)) if board.reference == *r => return Ok(board),
-            (_, Some(r)) => r,
-            (None, None) => return Err(ApiError::rejected(format!("доска {id} неизвестна"))),
-        };
+        if reference.board_id != name && reference.title.as_deref() != Some(name) {
+            let message = format!(
+                "доска запроса — {}, в адресе — '{name}'",
+                reference.board_id
+            );
+            return Err(bad_request(message));
+        }
+        let known = self.read(|store, _| store.board_by_key(&reference.board_id))?;
+        if let Some(board) = known.filter(|b| b.reference == *reference) {
+            return Ok(board);
+        }
         let seq = kanband::cursor(reference)?;
-        self.write(|store, _| store.register_board(reference, seq))?;
+        let id = self.write(|store, _| store.register_board(reference, seq))?;
         self.watch_board(&id);
         Ok(Board {
+            id,
             reference: reference.clone(),
             seq,
         })
     }
 
-    /// Адрес из запроса; доска — `board_id`, как бы её ни назвали.
+    /// Адрес из запроса; доска — `id`, как бы её ни назвали.
     pub fn addr(&self, text: &str) -> Result<Addr, ApiError> {
         let addr: Addr = text.parse().map_err(bad_request)?;
-        let board = self.read(|store, _| store.board_id(&addr.board))?;
+        let board = self.read(|store, _| store.resolve_board(&addr.board))?;
         Ok(Addr { board, ..addr })
     }
 
     pub fn channel(&self, text: &str) -> Result<Channel, ApiError> {
         let channel: Channel = text.parse().map_err(bad_request)?;
-        let board = self.read(|store, _| store.board_id(channel.board()))?;
+        let board = self.read(|store, _| store.resolve_board(channel.board()))?;
         Ok(channel.with_board(board))
     }
 
@@ -250,7 +260,7 @@ impl App {
     pub fn scoped(&self, text: &str) -> Result<String, ApiError> {
         match text.split_once('/') {
             Some((board, name)) => {
-                let board = self.read(|store, _| store.board_id(board))?;
+                let board = self.read(|store, _| store.resolve_board(board))?;
                 Ok(format!("{board}/{name}"))
             }
             None => Ok(text.to_owned()),
@@ -297,29 +307,45 @@ impl App {
             .map_err(|e| e.to_string())
     }
 
-    /// Проход по времени: lease, отсутствие, долгие ожидания, срок хранения.
-    pub fn sweep(&self) -> Result<(), ApiError> {
-        for notice in self.write(|store, env| store.sweep(env))? {
-            self.notify(&notice);
-        }
-        Ok(())
+    /// Проход по времени: lease, отсутствие, долгие ожидания, срок хранения. Уведомления идут
+    /// своими потоками: ждать их демону не нужно.
+    pub fn sweep(&self) -> Result<Vec<JoinHandle<()>>, ApiError> {
+        let notices = self.write(|store, env| store.sweep(env))?;
+        Ok(notices.into_iter().map(|n| self.notify(n)).collect())
     }
 
     /// Сбой уведомления — в лог: повтор нарушил бы «одно уведомление».
-    fn notify(&self, notice: &Notice) {
-        let command = &self.config.notify_command;
-        let failure = match std::process::Command::new(command)
+    fn notify(&self, notice: Notice) -> JoinHandle<()> {
+        let command = self.config.notify_command.clone();
+        // Запуск здесь, в потоке — только ожидание: остановка демона уведомление не теряет.
+        let started = std::process::Command::new(&command)
             .args([&notice.summary, &notice.body])
-            .status()
-        {
-            Ok(status) if status.success() => return,
-            Ok(status) => status.to_string(),
-            Err(e) => e.to_string(),
-        };
-        eprintln!(
-            "relayd: {command}: {failure}; не показано: {} — {}",
-            notice.summary, notice.body
-        );
+            .spawn();
+        std::thread::spawn(move || {
+            if let Err(failure) = started.map_err(|e| e.to_string()).and_then(finish) {
+                eprintln!(
+                    "relayd: {command}: {failure}; не показано: {} — {}",
+                    notice.summary, notice.body
+                );
+            }
+        })
+    }
+}
+
+/// Дождаться команды уведомления; зависшую — завершить.
+fn finish(mut child: Child) -> Result<(), String> {
+    let started = Instant::now();
+    loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(status) if status.success() => return Ok(()),
+            Some(status) => return Err(status.to_string()),
+            None if started.elapsed() < NOTIFY_TIMEOUT => std::thread::sleep(NOTIFY_POLL),
+            None => {
+                child.kill().map_err(|e| e.to_string())?;
+                child.wait().map_err(|e| e.to_string())?;
+                return Err(format!("не завершилась за {NOTIFY_TIMEOUT:?}"));
+            }
+        }
     }
 }
 

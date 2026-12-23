@@ -21,7 +21,7 @@
 //! | `/lock/renew`, `/lock/release` | `LockRequest` | `LockStatus` |
 //! | `/lock/status` | `ResourceRequest` | `LockStatus` |
 //!
-//! `<board>` в адресах и каналах запроса — `board_id` или `title`; в ответах — `board_id`.
+//! `<board>` в адресах и каналах запроса — `id`, `title` или `board_id`; в ответах — `id`.
 //!
 //! Ошибка — статус ≠ 200 и `ApiError`.
 
@@ -100,15 +100,31 @@ text_enum!(Scope {
 pub struct BoardRef {
     pub board_id: String,
     pub title: Option<String>,
+    pub folder: PathBuf,
     pub config: PathBuf,
     pub socket: PathBuf,
 }
 
-/// Отказ, когда `title` носят несколько досок: один текст у CLI и демона.
-pub fn ambiguous_title(title: &str, board_ids: &[String]) -> String {
+/// Доска, известная демону. `id` выдаёт демон: он стоит в адресах и каналах.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Board {
+    pub id: i64,
+    pub board_id: String,
+    pub title: Option<String>,
+    pub folder: PathBuf,
+}
+
+/// Число на месте доски — всегда `id`, даже если такой `title` есть.
+pub fn is_board_number(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Отказ, когда `title` носят несколько досок. `field` — чем их различить: CLI знает `board_id`,
+/// демон — `id`.
+pub fn ambiguous_title(title: &str, field: &str, found: &[String]) -> String {
     format!(
-        "досок с title '{title}' несколько, укажи board_id: {}",
-        board_ids.join(", ")
+        "досок с title '{title}' несколько, укажи {field}: {}",
+        found.join(", ")
     )
 }
 
@@ -144,6 +160,15 @@ pub struct AddrRequest {
 pub struct IdRequest {
     pub id: i64,
 }
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CancelRequest {
+    pub id: i64,
+    pub from: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BoardsRequest {}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Done {
@@ -197,7 +222,7 @@ pub struct Event {
     pub kind: Kind,
     pub from: String,
     pub to: Option<String>,
-    pub board: String,
+    pub board: i64,
     pub epic: Option<String>,
     pub card: Option<String>,
     /// Только у `decision`.
