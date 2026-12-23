@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use relay_core::api::{ApiError, BoardRef};
+use relay_core::api::{ApiError, BoardRef, ErrorKind};
+use relay_core::{Addr, Channel};
 use tokio::sync::{Notify, watch};
 
 use crate::kanband;
@@ -72,7 +73,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl App {
     pub fn open(db: &Path, config: Config, clock: Clock) -> Result<Arc<Self>, StoreError> {
         let store = Store::open(db)?;
-        let boards = store.board_names()?;
+        let boards = store.board_ids()?;
         let app = Arc::new(Self {
             store: Mutex::new(store),
             config,
@@ -201,31 +202,59 @@ impl App {
         }
     }
 
-    /// Доска из запроса или уже известная демону. Новая — проверить в `kanband`, запомнить,
-    /// следить за её событиями.
+    /// Доска по `board_id` или `title`. `given` — как её видит `kanban` от папки вызова:
+    /// новую проверить в `kanband`, запомнить, следить за её событиями.
     pub fn board(
         self: &Arc<Self>,
         name: &str,
         given: Option<&BoardRef>,
     ) -> Result<Board, ApiError> {
-        let known = self.read(|store, _| store.board(name))?;
+        let id = match given {
+            Some(r) if r.board_id == name || r.title.as_deref() == Some(name) => r.board_id.clone(),
+            Some(r) => {
+                let message = format!("доска запроса — {}, в адресе — '{name}'", r.board_id);
+                return Err(bad_request(message));
+            }
+            None => self.read(|store, _| store.board_id(name))?,
+        };
+        let known = self.read(|store, _| store.board(&id))?;
         let reference = match (known, given) {
             (Some(board), None) => return Ok(board),
             (Some(board), Some(r)) if board.reference == *r => return Ok(board),
             (_, Some(r)) => r,
-            (None, None) => {
-                return Err(ApiError::rejected(format!(
-                    "доска '{name}' неизвестна: первый join или channel open — из папки проекта"
-                )));
-            }
+            (None, None) => return Err(ApiError::rejected(format!("доска {id} неизвестна"))),
         };
         let seq = kanband::cursor(reference)?;
-        self.write(|store, _| store.register_board(name, reference, seq))?;
-        self.watch_board(name);
+        self.write(|store, _| store.register_board(reference, seq))?;
+        self.watch_board(&id);
         Ok(Board {
             reference: reference.clone(),
             seq,
         })
+    }
+
+    /// Адрес из запроса; доска — `board_id`, как бы её ни назвали.
+    pub fn addr(&self, text: &str) -> Result<Addr, ApiError> {
+        let addr: Addr = text.parse().map_err(bad_request)?;
+        let board = self.read(|store, _| store.board_id(&addr.board))?;
+        Ok(Addr { board, ..addr })
+    }
+
+    pub fn channel(&self, text: &str) -> Result<Channel, ApiError> {
+        let channel: Channel = text.parse().map_err(bad_request)?;
+        let board = self.read(|store, _| store.board_id(channel.board()))?;
+        Ok(channel.with_board(board))
+    }
+
+    /// Фильтр `<board>/<имя>`; без доски — как есть.
+    pub fn scoped(&self, text: &str) -> Result<String, ApiError> {
+        match text.split_once('/') {
+            Some((board, name)) => {
+                let board = self.read(|store, _| store.board_id(board))?;
+                Ok(format!("{board}/{name}"))
+            }
+            None => Ok(text.to_owned()),
+        }
     }
 
     pub fn card(self: &Arc<Self>, board: &str, id: &str) -> Result<Card, ApiError> {
@@ -292,6 +321,10 @@ impl App {
             notice.summary, notice.body
         );
     }
+}
+
+pub fn bad_request(message: String) -> ApiError {
+    ApiError::new(ErrorKind::BadRequest, message)
 }
 
 /// Соединение `wait` открыто, пока жив этот объект: обрыв клиента роняет future обработчика.

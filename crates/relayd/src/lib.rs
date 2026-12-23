@@ -12,14 +12,15 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use relay_core::api::{
-    AckRequest, AcquireRequest, AddrRequest, AnswerRequest, ApiError, ChannelRequest, Closed,
-    DecisionRequest, Done, ErrorKind, EventView, FeedItem, FeedRequest, IdRequest, JoinRequest,
-    Joined, LockRequest, LockStatus, LogRequest, Next, Participant, Published, ResourceRequest,
-    SendRequest, WaitRequest, Waited, WhoRequest,
+    AckRequest, AcquireRequest, Acquired, AddrRequest, AnswerRequest, ApiError, ChannelRequest,
+    Closed, DecisionRequest, Done, ErrorKind, EventView, FeedItem, FeedRequest, IdRequest,
+    JoinRequest, Joined, LockRequest, LockStatus, LogRequest, Next, Participant, Published,
+    ResourceRequest, SendRequest, WaitRequest, Waited, WhoRequest,
 };
 use relay_core::{Addr, Channel, Role};
 use serde_json::json;
 
+use state::bad_request;
 pub use state::{App, Clock, Config};
 pub use store::Limits;
 
@@ -89,18 +90,6 @@ async fn reply<T: Send + 'static>(
     Ok(Json(blocking(app, f).await?))
 }
 
-fn bad_request(message: String) -> ApiError {
-    ApiError::new(ErrorKind::BadRequest, message)
-}
-
-fn addr(text: &str) -> Result<Addr, ApiError> {
-    text.parse().map_err(bad_request)
-}
-
-fn channel_name(text: &str) -> Result<Channel, ApiError> {
-    text.parse().map_err(bad_request)
-}
-
 fn lease(ms: Option<u64>) -> Result<Option<i64>, ApiError> {
     match ms {
         Some(0) => Err(bad_request("--lease: нужен срок больше нуля".into())),
@@ -115,14 +104,15 @@ fn lease(ms: Option<u64>) -> Result<Option<i64>, ApiError> {
 
 async fn channel(State(app): State<Arc<App>>, Json(req): Json<ChannelRequest>) -> Reply<Done> {
     reply(&app, move |app| {
-        let channel = channel_name(&req.channel)?;
+        let channel: Channel = req.channel.parse().map_err(bad_request)?;
         if let Channel::Direct(_) = channel {
             return Err(bad_request(format!("{channel} существует неявно")));
         }
-        let board = app.board(channel.board(), req.board.as_ref())?;
+        let board = app.board(channel.board(), req.board.as_ref())?.reference;
         if let (true, Channel::Epic { epic, .. }) = (req.open, &channel) {
-            kanband::require_epic(&board.reference, epic)?;
+            kanband::require_epic(&board, epic)?;
         }
+        let channel = channel.with_board(board.board_id);
         app.write(|store, _| store.set_channel(&channel, req.open))?;
         let state = if req.open {
             "открыт"
@@ -140,36 +130,37 @@ async fn channel(State(app): State<Arc<App>>, Json(req): Json<ChannelRequest>) -
 /// агент — эпик карточки, трейн — доску.
 async fn join(State(app): State<Arc<App>>, Json(req): Json<JoinRequest>) -> Reply<Joined> {
     reply(&app, move |app| {
-        let addr = addr(&req.addr)?;
+        let given: Addr = req.addr.parse().map_err(bad_request)?;
         let role: Role = req.role.parse().map_err(bad_request)?;
-        if role != addr.role {
-            return Err(bad_request(format!("--role {}: адрес {addr}", req.role)));
+        if role != given.role {
+            return Err(bad_request(format!("--role {}: адрес {given}", req.role)));
         }
         if let Some(card) = &req.card
-            && (role != Role::Agent || *card != addr.name)
+            && (role != Role::Agent || *card != given.name)
         {
-            return Err(bad_request(format!("--card {card}: адрес {addr}")));
+            return Err(bad_request(format!("--card {card}: адрес {given}")));
         }
-        let board = app.board(&addr.board, req.board.as_ref())?;
+        let reference = app.board(&given.board, req.board.as_ref())?.reference;
         let epic = match role {
-            Role::Agent => kanband::card(&board.reference, &addr.name)?.epic,
-            Role::Orch => Some(addr.name.clone()),
+            Role::Agent => kanband::card(&reference, &given.name)?.epic,
+            Role::Orch => Some(given.name.clone()),
             Role::Train => None,
         };
+        let board = reference.board_id;
         let mut channels: Vec<Channel> = epic
             .iter()
             .map(|epic| Channel::Epic {
-                board: addr.board.clone(),
+                board: board.clone(),
                 epic: epic.clone(),
             })
             .collect();
         if role != Role::Agent {
             channels.push(Channel::Board {
-                board: addr.board.clone(),
+                board: board.clone(),
             });
         }
         for name in &req.channels {
-            let channel = channel_name(name)?;
+            let channel = app.channel(name)?;
             if let Channel::Direct(_) = channel {
                 return Err(bad_request(format!("{channel}: войти в него нельзя")));
             }
@@ -177,6 +168,7 @@ async fn join(State(app): State<Arc<App>>, Json(req): Json<JoinRequest>) -> Repl
                 channels.push(channel);
             }
         }
+        let addr = Addr { board, ..given };
         app.write(|store, env| {
             let session = req.session.as_deref();
             store.join(&addr, epic.as_deref(), session, &channels, env.now)
@@ -191,10 +183,11 @@ async fn join(State(app): State<Arc<App>>, Json(req): Json<JoinRequest>) -> Repl
 
 async fn leave(State(app): State<Arc<App>>, Json(req): Json<AddrRequest>) -> Reply<Done> {
     reply(&app, move |app| {
-        app.touch(&req.addr)?;
-        app.write(|store, env| store.leave(&req.addr, env))?;
+        let addr = app.addr(&req.addr)?.to_string();
+        app.touch(&addr)?;
+        app.write(|store, env| store.leave(&addr, env))?;
         Ok(Done {
-            message: format!("{} вышел", req.addr),
+            message: format!("{addr} вышел"),
         })
     })
     .await
@@ -203,19 +196,21 @@ async fn leave(State(app): State<Arc<App>>, Json(req): Json<AddrRequest>) -> Rep
 /// Держит соединение, пока у адресов нет `new`. Предела нет; демон закрывается →
 /// `closing`, клиент переподключается.
 async fn wait(State(app): State<Arc<App>>, Json(req): Json<WaitRequest>) -> Reply<Waited> {
-    let mut addrs = req.addrs;
-    addrs.sort();
-    addrs.dedup();
-    if addrs.is_empty() {
+    if req.addrs.is_empty() {
         return Err(bad_request("wait: нужен адрес".into()).into());
     }
-    let checked = addrs.clone();
-    blocking(&app, move |app| {
-        for addr in &checked {
+    let addrs = blocking(&app, move |app| {
+        let mut addrs = Vec::new();
+        for text in &req.addrs {
+            addrs.push(app.addr(text)?.to_string());
+        }
+        addrs.sort();
+        addrs.dedup();
+        for addr in &addrs {
             app.read(|store, _| store.require_joined(addr))?;
             app.touch(addr)?;
         }
-        Ok(())
+        Ok(addrs)
     })
     .await?;
     let Some((_guard, replaced)) = app.open_wait(&addrs, req.started_us) else {
@@ -246,8 +241,8 @@ fn closed_down() -> ApiError {
 
 async fn next(State(app): State<Arc<App>>, Json(req): Json<AddrRequest>) -> Reply<Next> {
     reply(&app, move |app| {
-        let addr = addr(&req.addr)?;
-        app.touch(&req.addr)?;
+        let addr = app.addr(&req.addr)?;
+        app.touch(&addr.to_string())?;
         app.write(|store, env| store.next(&addr, env))
     })
     .await
@@ -255,8 +250,8 @@ async fn next(State(app): State<Arc<App>>, Json(req): Json<AddrRequest>) -> Repl
 
 async fn ack(State(app): State<Arc<App>>, Json(req): Json<AckRequest>) -> Reply<Closed> {
     reply(&app, move |app| {
-        let addr = addr(&req.addr)?;
-        app.touch(&req.addr)?;
+        let addr = app.addr(&req.addr)?;
+        app.touch(&addr.to_string())?;
         app.write(|store, env| store.ack(&addr, req.id, req.next, env))
     })
     .await
@@ -264,8 +259,8 @@ async fn ack(State(app): State<Arc<App>>, Json(req): Json<AckRequest>) -> Reply<
 
 async fn answer(State(app): State<Arc<App>>, Json(req): Json<AnswerRequest>) -> Reply<Closed> {
     reply(&app, move |app| {
-        let from = addr(&req.from)?;
-        app.touch(&req.from)?;
+        let from = app.addr(&req.from)?;
+        app.touch(&from.to_string())?;
         app.write(|store, env| {
             let reference = req.reference.as_deref();
             store.answer(&from, req.id, &req.body, reference, req.next, env)
@@ -274,9 +269,13 @@ async fn answer(State(app): State<Arc<App>>, Json(req): Json<AnswerRequest>) -> 
     .await
 }
 
-async fn send(State(app): State<Arc<App>>, Json(req): Json<SendRequest>) -> Reply<Published> {
+async fn send(State(app): State<Arc<App>>, Json(mut req): Json<SendRequest>) -> Reply<Published> {
     reply(&app, move |app| {
-        let channel = channel_name(&req.channel)?;
+        let channel = app.channel(&req.channel)?;
+        req.from = app.addr(&req.from)?.to_string();
+        if let Some(to) = &mut req.to {
+            *to = app.addr(to)?.to_string();
+        }
         app.touch(&req.from)?;
         let card = match &req.card {
             Some(id) => Some(app.card(channel.board(), id)?),
@@ -289,10 +288,19 @@ async fn send(State(app): State<Arc<App>>, Json(req): Json<SendRequest>) -> Repl
 
 async fn decision(
     State(app): State<Arc<App>>,
-    Json(req): Json<DecisionRequest>,
+    Json(mut req): Json<DecisionRequest>,
 ) -> Reply<Published> {
     reply(&app, move |app| {
-        let channel = channel_name(&req.channel)?;
+        let channel = app.channel(&req.channel)?;
+        let from = app.addr(&req.from)?;
+        // Решение говорит от лица пользователя, а с ним говорит только оркестратор.
+        if from.role != Role::Orch {
+            return Err(bad_request(format!(
+                "decision --from {from}: решения публикует оркестратор"
+            )));
+        }
+        req.from = from.to_string();
+        app.touch(&req.from)?;
         let cards = req
             .cards
             .iter()
@@ -317,27 +325,54 @@ async fn show(State(app): State<Arc<App>>, Json(req): Json<IdRequest>) -> Reply<
     reply(&app, move |app| app.read(|store, _| store.show(req.id))).await
 }
 
-async fn feed(State(app): State<Arc<App>>, Json(req): Json<FeedRequest>) -> Reply<Vec<FeedItem>> {
-    reply(&app, move |app| app.read(|store, _| store.feed(&req))).await
+async fn feed(
+    State(app): State<Arc<App>>,
+    Json(mut req): Json<FeedRequest>,
+) -> Reply<Vec<FeedItem>> {
+    reply(&app, move |app| {
+        if let Some(addr) = &mut req.addr {
+            *addr = app.addr(addr)?.to_string();
+        }
+        // relayd — отправитель событий lock, не адрес.
+        if let Some(from) = req.from.as_mut().filter(|f| *f != store::DAEMON) {
+            *from = app.addr(from)?.to_string();
+        }
+        if let Some(channel) = &mut req.channel {
+            *channel = app.channel(channel)?.to_string();
+        }
+        if let Some(card) = &mut req.card {
+            *card = app.scoped(card)?;
+        }
+        app.read(|store, _| store.feed(&req))
+    })
+    .await
 }
 
-async fn log(State(app): State<Arc<App>>, Json(req): Json<LogRequest>) -> Reply<Vec<EventView>> {
-    reply(&app, move |app| app.read(|store, _| store.log(&req))).await
+async fn log(
+    State(app): State<Arc<App>>,
+    Json(mut req): Json<LogRequest>,
+) -> Reply<Vec<EventView>> {
+    reply(&app, move |app| {
+        for name in [&mut req.card, &mut req.epic].into_iter().flatten() {
+            *name = app.scoped(name)?;
+        }
+        app.read(|store, _| store.log(&req))
+    })
+    .await
 }
 
 async fn who(State(app): State<Arc<App>>, Json(req): Json<WhoRequest>) -> Reply<Vec<Participant>> {
     reply(&app, move |app| {
+        let channel = req.channel.map(|c| app.channel(&c)).transpose()?;
+        let channel = channel.map(|c| c.to_string());
         let waiting = |addr: &str| app.is_waiting(addr);
-        app.read(|store, env| store.who(req.channel.as_deref(), &waiting, env))
+        app.read(|store, env| store.who(channel.as_deref(), &waiting, env))
     })
     .await
 }
 
 /// С `wait` держит соединение до выдачи: ответ — сигнал, что блокировка у `holder`.
-async fn acquire(
-    State(app): State<Arc<App>>,
-    Json(req): Json<AcquireRequest>,
-) -> Reply<LockStatus> {
+async fn acquire(State(app): State<Arc<App>>, Json(req): Json<AcquireRequest>) -> Reply<Acquired> {
     let lease = lease(req.lease_ms)?;
     let AcquireRequest {
         resource,
@@ -345,22 +380,26 @@ async fn acquire(
         wait,
         ..
     } = req;
-    let h = holder.clone();
-    blocking(&app, move |app| app.touch(&h)).await?;
+    let holder = blocking(&app, move |app| {
+        let holder = app.addr(&holder)?.to_string();
+        app.touch(&holder)?;
+        Ok(holder)
+    })
+    .await?;
     // Ожидание открыто раньше постановки в очередь: выдача между ними не уйдёт во входящие.
     let _guard = wait.then(|| app.open_lock_wait(&resource, &holder));
     let mut changes = app.changes();
     let mut closing = app.closing();
     let (r, h) = (resource.clone(), holder.clone());
-    let mut status = blocking(&app, move |app| {
+    let mut state = blocking(&app, move |app| {
         app.write(|store, env| store.acquire(&r, &h, lease, env))
     })
     .await?;
     loop {
-        if !wait || status.holder.as_ref() == Some(&holder) {
-            return Ok(Json(status));
+        if !wait || state.granted {
+            return Ok(Json(state));
         }
-        if !status.queue.contains(&holder) {
+        if state.place.is_none() {
             let gone = format!("{holder} больше не в очереди на {resource}");
             return Err(ApiError::rejected(gone).into());
         }
@@ -369,23 +408,26 @@ async fn acquire(
             _ = closing.wait_for(|c| *c) => return Err(closed_down().into()),
         }
         let r = resource.clone();
-        status = blocking(&app, move |app| app.read(|store, _| store.lock_status(&r))).await?;
+        let status = blocking(&app, move |app| app.read(|store, _| store.lock_status(&r))).await?;
+        state = store::acquired(status, &holder);
     }
 }
 
 async fn renew(State(app): State<Arc<App>>, Json(req): Json<LockRequest>) -> Reply<LockStatus> {
     reply(&app, move |app| {
         let lease = lease(req.lease_ms)?;
-        app.touch(&req.holder)?;
-        app.write(|store, env| store.renew(&req.resource, &req.holder, lease, env))
+        let holder = app.addr(&req.holder)?.to_string();
+        app.touch(&holder)?;
+        app.write(|store, env| store.renew(&req.resource, &holder, lease, env))
     })
     .await
 }
 
 async fn release(State(app): State<Arc<App>>, Json(req): Json<LockRequest>) -> Reply<LockStatus> {
     reply(&app, move |app| {
-        app.touch(&req.holder)?;
-        app.write(|store, env| store.release(&req.resource, &req.holder, env))
+        let holder = app.addr(&req.holder)?.to_string();
+        app.touch(&holder)?;
+        app.write(|store, env| store.release(&req.resource, &holder, env))
     })
     .await
 }

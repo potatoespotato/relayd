@@ -1,15 +1,19 @@
 //! `relayd` — слушает Unix socket; второй экземпляр на том же сокете выходит с 0.
 
+use std::fs::{File, TryLockError};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use relay_core::client::{Client, default_socket};
 use relay_core::duration;
 use relayd::{App, Clock, Config, Limits, router};
 use tokio::net::UnixListener;
+
+/// Сколько ждать, пока прежний демон закончит остановку.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Шина сообщений оркестраторов, агентов и merge-train: демон.
 #[derive(Parser)]
@@ -76,6 +80,27 @@ fn private_dir(file: &Path) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", dir.display()))
 }
 
+/// Один демон на базу: два процесса `relay` запускают демон одновременно, а у разных окружений
+/// бывает разный сокет. Замок держит процесс до выхода. `None` — на нашем сокете уже отвечает
+/// другой демон; прежнему, который останавливается, даётся время выйти.
+fn lock_db(db: &Path, client: &Client) -> Result<Option<File>, String> {
+    let path = db.with_added_extension("lock");
+    let failed = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let file = File::create(&path).map_err(|e| failed(&e))?;
+    let started = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::Error(e)) => return Err(failed(&e)),
+            Err(TryLockError::WouldBlock) if client.is_up() => return Ok(None),
+            Err(TryLockError::WouldBlock) if started.elapsed() >= LOCK_TIMEOUT => {
+                return Err(failed(&"базу держит другой relayd на другом сокете"));
+            }
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
 /// SIGINT или SIGTERM.
 async fn shutdown() {
     use tokio::signal::unix::{SignalKind, signal};
@@ -115,7 +140,8 @@ async fn sweeper(app: Arc<App>, every: Duration) {
 
 async fn run(args: Args) -> Result<(), String> {
     let socket = args.socket.unwrap_or_else(default_socket);
-    if Client::new(&socket).is_up() {
+    let client = Client::new(&socket);
+    if client.is_up() {
         eprintln!("relayd: уже работает на {}", socket.display());
         return Ok(());
     }
@@ -125,7 +151,11 @@ async fn run(args: Args) -> Result<(), String> {
     };
     private_dir(&socket)?;
     private_dir(&db)?;
-    // Сокет остался от упавшего демона: соединение не прошло выше.
+    let Some(_db_lock) = lock_db(&db, &client)? else {
+        eprintln!("relayd: уже работает на {}", socket.display());
+        return Ok(());
+    };
+    // Замок базы наш, на сокете никто не ответил: он остался от упавшего демона.
     if socket.exists() {
         std::fs::remove_file(&socket).map_err(|e| format!("{}: {e}", socket.display()))?;
     }

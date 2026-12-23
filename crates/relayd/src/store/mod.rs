@@ -10,17 +10,16 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
-use relay_core::api::{ApiError, BoardRef, ErrorKind, Kind, Scope};
+use relay_core::api::{ApiError, BoardRef, ErrorKind, Kind, Scope, ambiguous_title};
 use relay_core::{Addr, Channel, Role};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
+pub use locks::acquired;
 use schema::MIGRATIONS;
 pub use sweep::Notice;
 
 /// `from` событий, которые пишет сам демон (`lock`).
 pub const DAEMON: &str = "relayd";
-/// `from` решений пользователя.
-const USER: &str = "user";
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -131,6 +130,8 @@ struct NewEvent<'a> {
     reference: Option<&'a str>,
     reply_to: Option<i64>,
     blocking: bool,
+    /// Только у `lock`.
+    resource: Option<&'a str>,
 }
 
 /// Строка `participants`, нужная операциям.
@@ -177,28 +178,19 @@ impl Store {
     }
 
     /// Запомнить доску и открыть её канал: `board:` существует с первого обращения.
-    pub fn register_board(&mut self, name: &str, r: &BoardRef, seq: i64) -> Result<()> {
+    /// Курсор прежнего `kanband` остаётся: закрытия карточек, ещё не прочитанные потоком доски,
+    /// не теряются при смене `title`.
+    pub fn register_board(&mut self, r: &BoardRef, seq: i64) -> Result<()> {
         let tx = self.conn.transaction()?;
-        let clash: Option<(String, String)> = tx
-            .query_row(
-                "SELECT name, board_id FROM boards WHERE (board_id = ?1) <> (name = ?2)",
-                [&r.board_id, name],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        if let Some((known, id)) = clash {
-            return reject(format!(
-                "имя '{name}' и доска {} не сходятся: '{known}' — это доска {id}",
-                r.board_id
-            ));
-        }
         tx.execute(
-            "INSERT INTO boards (name, board_id, config, socket, seq) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (name) DO UPDATE SET
-               config = excluded.config, socket = excluded.socket, seq = excluded.seq",
+            "INSERT INTO boards (board_id, title, config, socket, seq) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (board_id) DO UPDATE SET
+               title = excluded.title, config = excluded.config, socket = excluded.socket,
+               seq = CASE WHEN config = excluded.config AND socket = excluded.socket
+                 THEN seq ELSE excluded.seq END",
             params![
-                name,
                 r.board_id,
+                r.title,
                 r.config.to_string_lossy(),
                 r.socket.to_string_lossy(),
                 seq
@@ -207,36 +199,55 @@ impl Store {
         tx.execute(
             "INSERT INTO channels (name, board, state) VALUES (?1, ?2, 'open')
              ON CONFLICT (name) DO NOTHING",
-            [&format!("board:{name}"), name],
+            [&format!("board:{}", r.board_id), &r.board_id],
         )?;
         tx.commit()?;
         Ok(())
     }
 
-    pub fn board(&self, name: &str) -> Result<Option<Board>> {
+    pub fn board(&self, board_id: &str) -> Result<Option<Board>> {
         Ok(self
             .conn
             .query_row(
-                "SELECT board_id, config, socket, seq FROM boards WHERE name = ?1",
-                [name],
+                "SELECT board_id, title, config, socket, seq FROM boards WHERE board_id = ?1",
+                [board_id],
                 |r| {
                     Ok(Board {
                         reference: BoardRef {
                             board_id: r.get(0)?,
-                            config: r.get::<_, String>(1)?.into(),
-                            socket: r.get::<_, String>(2)?.into(),
+                            title: r.get(1)?,
+                            config: r.get::<_, String>(2)?.into(),
+                            socket: r.get::<_, String>(3)?.into(),
                         },
-                        seq: r.get(3)?,
+                        seq: r.get(4)?,
                     })
                 },
             )
             .optional()?)
     }
 
-    pub fn board_names(&self) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare("SELECT name FROM boards")?;
-        let names = stmt.query_map([], |r| r.get(0))?;
-        Ok(names.collect::<rusqlite::Result<_>>()?)
+    /// `board_id` доски, названной по `board_id` или `title`.
+    pub fn board_id(&self, name: &str) -> Result<String> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT board_id FROM boards WHERE board_id = ?1 OR title = ?1
+             ORDER BY board_id <> ?1, board_id",
+        )?;
+        let mut found: Vec<String> = stmt
+            .query_map([name], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        match found.len() {
+            0 => reject(format!(
+                "доска '{name}' неизвестна: первый join или channel open — из папки проекта"
+            )),
+            n if n == 1 || found[0] == name => Ok(found.swap_remove(0)),
+            _ => reject(ambiguous_title(name, &found)),
+        }
+    }
+
+    pub fn board_ids(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT board_id FROM boards")?;
+        let ids = stmt.query_map([], |r| r.get(0))?;
+        Ok(ids.collect::<rusqlite::Result<_>>()?)
     }
 
     /// События `kanband` до `seq` обработаны; `closed` — карточки и время их закрытия.
@@ -270,7 +281,7 @@ impl Store {
             )?;
         }
         tx.execute(
-            "UPDATE boards SET seq = ?1 WHERE name = ?2",
+            "UPDATE boards SET seq = ?1 WHERE board_id = ?2",
             params![seq, board],
         )?;
         tx.commit()?;
@@ -335,7 +346,7 @@ impl Store {
             Some(s) => format!("вошёл, сессия {s}"),
             None => "вошёл".to_owned(),
         };
-        journal(&tx, &member(&tx, &name)?, Kind::Presence, &subject, now)?;
+        presence(&tx, &member(&tx, &name)?, &subject, now)?;
         tx.commit()?;
         Ok(())
     }
@@ -350,7 +361,7 @@ impl Store {
              WHERE addr = ?1",
             [addr],
         )?;
-        journal(&tx, &who, Kind::Presence, "вышел", env.now)?;
+        presence(&tx, &who, "вышел", env.now)?;
         tx.commit()?;
         Ok(())
     }
@@ -377,7 +388,7 @@ fn touch(tx: &Transaction<'_>, addr: &str, now: i64) -> Result<()> {
         params![now, addr],
     )?;
     if who.absent {
-        journal(tx, &who, Kind::Presence, "вернулся", now)?;
+        presence(tx, &who, "вернулся", now)?;
     }
     Ok(())
 }
@@ -438,8 +449,8 @@ fn require_open(conn: &Connection, channel: &Channel) -> Result<()> {
 fn publish(tx: &Transaction<'_>, now: i64, e: &NewEvent<'_>, recipients: &[String]) -> Result<i64> {
     tx.execute(
         "INSERT INTO events (created_at, channel, board, epic, card, from_addr, to_addr, kind,
-           scope, subject, body, ref, reply_to, blocking)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+           scope, subject, body, ref, reply_to, blocking, resource)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         params![
             now,
             e.channel,
@@ -454,7 +465,8 @@ fn publish(tx: &Transaction<'_>, now: i64, e: &NewEvent<'_>, recipients: &[Strin
             e.body,
             e.reference,
             e.reply_to,
-            e.blocking
+            e.blocking,
+            e.resource
         ],
     )?;
     let id = tx.last_insert_rowid();
@@ -474,19 +486,21 @@ fn publish(tx: &Transaction<'_>, now: i64, e: &NewEvent<'_>, recipients: &[Strin
     Ok(id)
 }
 
-/// Запись журнала об участнике (`presence`, `lock`) без доставки.
-fn journal(tx: &Transaction<'_>, who: &Member, kind: Kind, subject: &str, now: i64) -> Result<i64> {
-    notice_about(tx, who, kind, subject, now, false)
+/// Запись журнала о присутствии участника; в очереди не попадает.
+fn presence(tx: &Transaction<'_>, who: &Member, subject: &str, now: i64) -> Result<()> {
+    about(tx, who, Kind::Presence, subject, None, now, &[])
 }
 
-fn notice_about(
+/// Событие демона об участнике: `presence` — от него, `lock` — ему.
+fn about(
     tx: &Transaction<'_>,
     who: &Member,
     kind: Kind,
     subject: &str,
+    resource: Option<&str>,
     now: i64,
-    deliver: bool,
-) -> Result<i64> {
+    recipients: &[String],
+) -> Result<()> {
     let cards: Vec<Card> = who
         .card
         .iter()
@@ -514,13 +528,10 @@ fn notice_about(
         reference: None,
         reply_to: None,
         blocking: false,
+        resource,
     };
-    let recipients = if deliver {
-        std::slice::from_ref(&who.addr)
-    } else {
-        &[]
-    };
-    publish(tx, now, &event, recipients)
+    publish(tx, now, &event, recipients)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -533,7 +544,7 @@ mod tests {
         store
             .conn
             .execute_batch(
-                "INSERT INTO boards VALUES ('b', 'id', '/c', '/s', 0);
+                "INSERT INTO boards VALUES ('b', NULL, '/c', '/s', 0);
                  INSERT INTO participants (addr, role, board, state, last_seen)
                    VALUES ('orch:b/X', 'orch', 'b', 'joined', 0);
                  INSERT INTO events (created_at, channel, board, from_addr, kind, subject, body, blocking)

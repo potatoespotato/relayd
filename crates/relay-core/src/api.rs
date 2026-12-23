@@ -17,9 +17,11 @@
 //! | `/feed` | `FeedRequest` | `Vec<FeedItem>` |
 //! | `/log` | `LogRequest` | `Vec<EventView>` |
 //! | `/who` | `WhoRequest` | `Vec<Participant>` |
-//! | `/lock/acquire` | `AcquireRequest` | `LockStatus` (с `wait` держит соединение) |
+//! | `/lock/acquire` | `AcquireRequest` | `Acquired` (с `wait` держит соединение) |
 //! | `/lock/renew`, `/lock/release` | `LockRequest` | `LockStatus` |
 //! | `/lock/status` | `ResourceRequest` | `LockStatus` |
+//!
+//! `<board>` в адресах и каналах запроса — `board_id` или `title`; в ответах — `board_id`.
 //!
 //! Ошибка — статус ≠ 200 и `ApiError`.
 
@@ -97,8 +99,17 @@ text_enum!(Scope {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardRef {
     pub board_id: String,
+    pub title: Option<String>,
     pub config: PathBuf,
     pub socket: PathBuf,
+}
+
+/// Отказ, когда `title` носят несколько досок: один текст у CLI и демона.
+pub fn ambiguous_title(title: &str, board_ids: &[String]) -> String {
+    format!(
+        "досок с title '{title}' несколько, укажи board_id: {}",
+        board_ids.join(", ")
+    )
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -265,6 +276,7 @@ pub struct SendRequest {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DecisionRequest {
+    pub from: String,
     pub channel: String,
     pub cards: Vec<String>,
     pub scope: Scope,
@@ -315,6 +327,7 @@ pub struct FeedRequest {
 pub struct LogRequest {
     pub card: Option<String>,
     pub epic: Option<String>,
+    pub resource: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -362,6 +375,16 @@ pub struct LockStatus {
     pub acquired_at: Option<String>,
     pub lease_until: Option<String>,
     pub queue: Vec<String>,
+}
+
+/// Итог `lock acquire`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Acquired {
+    pub granted: bool,
+    /// Место в очереди с 1, если не выдана.
+    pub place: Option<usize>,
+    #[serde(flatten)]
+    pub status: LockStatus,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -144,31 +144,36 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Хронология. К эпику относятся: события его канала и карточек, решения о его карточках,
-    /// блокировки и присутствие участников его канала.
+    /// Хронология. К эпику относятся события его канала и карточек, решения о его карточках,
+    /// присутствие его оркестратора и агентов. Блокировки эпику и карточке не принадлежат:
+    /// их история — по ресурсу.
     pub fn log(&self, f: &LogRequest) -> Result<Vec<EventView>> {
         let (card_board, card) = f.card.as_deref().map(scoped).unzip();
         let (epic_board, epic) = f.epic.as_deref().map(scoped).unzip();
         let sql = format!(
             "SELECT {} FROM events e
-             WHERE (?1 IS NULL OR e.board = ?1)
+             WHERE (?5 IS NULL OR e.resource = ?5)
+               AND (e.kind <> 'lock' OR (?2 IS NULL AND ?4 IS NULL))
+               AND (?1 IS NULL OR e.board = ?1)
                AND (?2 IS NULL OR EXISTS (
                  SELECT 1 FROM event_cards c WHERE c.event_id = e.id AND c.card = ?2))
                AND (?3 IS NULL OR e.board = ?3)
                AND (?4 IS NULL OR e.epic = ?4
                  OR e.channel IN (SELECT name FROM channels WHERE epic = ?4)
                  OR EXISTS (
-                   SELECT 1 FROM event_cards c WHERE c.event_id = e.id AND c.epic = ?4)
-                 OR (e.kind IN ('lock', 'presence')
-                   AND CASE e.kind WHEN 'lock' THEN e.to_addr ELSE e.from_addr END IN (
-                     SELECT m.addr FROM members m JOIN channels c ON c.name = m.channel
-                     WHERE c.epic = ?4 AND c.board = e.board)))
+                   SELECT 1 FROM event_cards c WHERE c.event_id = e.id AND c.epic = ?4))
              ORDER BY e.id",
             event_columns()
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let events = stmt.query_map(
-            params![card_board.flatten(), card, epic_board.flatten(), epic],
+            params![
+                card_board.flatten(),
+                card,
+                epic_board.flatten(),
+                epic,
+                f.resource
+            ],
             event_row,
         )?;
         events

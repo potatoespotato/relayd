@@ -83,6 +83,15 @@ pub enum Channel {
 }
 
 impl Channel {
+    /// Тот же канал под другим именем доски.
+    pub fn with_board(self, board: String) -> Self {
+        match self {
+            Self::Epic { epic, .. } => Self::Epic { board, epic },
+            Self::Board { .. } => Self::Board { board },
+            Self::Direct(addr) => Self::Direct(Addr { board, ..addr }),
+        }
+    }
+
     pub fn board(&self) -> &str {
         match self {
             Self::Epic { board, .. } | Self::Board { board } => board,

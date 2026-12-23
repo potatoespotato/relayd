@@ -1,10 +1,10 @@
 //! Блокировки ресурсов (SPEC § 4.6).
 
-use relay_core::api::{Kind, LockStatus};
+use relay_core::api::{Acquired, Kind, LockStatus};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::query::iso;
-use super::{Env, Member, Result, Store, joined, journal, member, ms, notice_about, reject};
+use super::{Env, Member, Result, Store, about, joined, member, ms, reject};
 
 impl Store {
     /// Взять или встать в очередь. Держателю и ожидающему повтор ничего не меняет:
@@ -15,7 +15,7 @@ impl Store {
         addr: &str,
         lease_ms: Option<i64>,
         env: &Env<'_>,
-    ) -> Result<LockStatus> {
+    ) -> Result<Acquired> {
         let tx = self.conn.transaction()?;
         let who = joined(&tx, addr)?;
         expire(&tx, env)?;
@@ -23,13 +23,7 @@ impl Store {
         match holder(&tx, resource)? {
             None => {
                 grant(&tx, resource, addr, lease, env)?;
-                journal(
-                    &tx,
-                    &who,
-                    Kind::Lock,
-                    &format!("взята: {resource}"),
-                    env.now,
-                )?;
+                lock_event(&tx, &who, "взята", resource, env, false)?;
             }
             Some(current) if current == addr => {}
             Some(_) => {
@@ -42,7 +36,7 @@ impl Store {
         }
         let status = status(&tx, resource)?;
         tx.commit()?;
-        Ok(status)
+        Ok(acquired(status, addr))
     }
 
     pub fn renew(
@@ -94,6 +88,40 @@ impl Store {
     pub fn lock_status(&self, resource: &str) -> Result<LockStatus> {
         status(&self.conn, resource)
     }
+}
+
+pub fn acquired(status: LockStatus, addr: &str) -> Acquired {
+    Acquired {
+        granted: status.holder.as_deref() == Some(addr),
+        place: status.queue.iter().position(|a| a == addr).map(|i| i + 1),
+        status,
+    }
+}
+
+/// Строка истории ресурса; `deliver` — ещё и во входящие участника.
+fn lock_event(
+    tx: &Transaction<'_>,
+    who: &Member,
+    what: &str,
+    resource: &str,
+    env: &Env<'_>,
+    deliver: bool,
+) -> Result<()> {
+    let recipients = if deliver {
+        std::slice::from_ref(&who.addr)
+    } else {
+        &[]
+    };
+    let subject = format!("{what}: {resource}");
+    about(
+        tx,
+        who,
+        Kind::Lock,
+        &subject,
+        Some(resource),
+        env.now,
+        recipients,
+    )
 }
 
 fn not_holder(status: &LockStatus, addr: &str) -> String {
@@ -173,21 +201,12 @@ fn pass_on(tx: &Transaction<'_>, resource: &str, env: &Env<'_>) -> Result<()> {
     let waiting = env
         .lock_waits
         .contains(&(resource.to_owned(), addr.clone()));
-    let subject = format!("выдана: {resource}");
-    notice_about(
-        tx,
-        &member(tx, &addr)?,
-        Kind::Lock,
-        &subject,
-        env.now,
-        !waiting,
-    )?;
+    lock_event(tx, &member(tx, &addr)?, "выдана", resource, env, !waiting)?;
     Ok(())
 }
 
 fn give_up(tx: &Transaction<'_>, resource: &str, who: &Member, env: &Env<'_>) -> Result<()> {
-    let subject = format!("освобождена: {resource}");
-    journal(tx, who, Kind::Lock, &subject, env.now)?;
+    lock_event(tx, who, "освобождена", resource, env, false)?;
     pass_on(tx, resource, env)
 }
 
@@ -215,13 +234,12 @@ pub(super) fn expire(tx: &Transaction<'_>, env: &Env<'_>) -> Result<usize> {
         .query_map([env.now], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     for (resource, holder) in &expired {
-        let subject = format!("утрачена по lease: {resource}");
-        notice_about(
+        lock_event(
             tx,
             &member(tx, holder)?,
-            Kind::Lock,
-            &subject,
-            env.now,
+            "утрачена по lease",
+            resource,
+            env,
             true,
         )?;
         pass_on(tx, resource, env)?;

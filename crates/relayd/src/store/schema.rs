@@ -2,11 +2,11 @@
 
 /// Миграции по порядку; `PRAGMA user_version` = число применённых.
 pub const MIGRATIONS: &[&str] = &[r#"
--- Доска под именем из адресов. UNIQUE(board_id): два имени одной доски дали бы два адреса
--- одному участнику. seq — курсор kanband /events.
+-- Во всех таблицах доска — board_id, в том числе внутри адресов и имён каналов.
+-- title — псевдоним на входе, может повторяться. seq — курсор kanband /events.
 CREATE TABLE boards (
-  name TEXT PRIMARY KEY,
-  board_id TEXT NOT NULL UNIQUE,
+  board_id TEXT PRIMARY KEY,
+  title TEXT,
   config TEXT NOT NULL,
   socket TEXT NOT NULL,
   seq INTEGER NOT NULL
@@ -14,7 +14,7 @@ CREATE TABLE boards (
 
 CREATE TABLE channels (
   name TEXT PRIMARY KEY,
-  board TEXT NOT NULL REFERENCES boards(name),
+  board TEXT NOT NULL REFERENCES boards(board_id),
   epic TEXT,
   state TEXT NOT NULL CHECK (state IN ('open', 'closed'))
 );
@@ -22,7 +22,7 @@ CREATE TABLE channels (
 CREATE TABLE participants (
   addr TEXT PRIMARY KEY,
   role TEXT NOT NULL CHECK (role IN ('orch', 'agent', 'train')),
-  board TEXT NOT NULL REFERENCES boards(name),
+  board TEXT NOT NULL REFERENCES boards(board_id),
   epic TEXT,
   card TEXT,
   session TEXT,
@@ -34,7 +34,7 @@ CREATE TABLE participants (
   absence_notified INTEGER NOT NULL DEFAULT 0 CHECK (absence_notified IN (0, 1))
 );
 
--- leave строку не удаляет: по ней log --epic находит блокировки и отсутствия участника.
+-- leave строку не удаляет: доставку отсекает participants.state, повторный join каналы возвращает.
 CREATE TABLE members (
   channel TEXT NOT NULL REFERENCES channels(name),
   addr TEXT NOT NULL REFERENCES participants(addr),
@@ -62,13 +62,17 @@ CREATE TABLE events (
   ref TEXT,
   reply_to INTEGER,
   blocking INTEGER NOT NULL CHECK (blocking IN (0, 1)),
+  -- Ресурс блокировки: log --resource.
+  resource TEXT,
   CHECK ((kind = 'decision') = (scope IS NOT NULL)),
-  CHECK (from_addr <> 'user' OR kind = 'decision')
+  CHECK ((kind = 'lock') = (resource IS NOT NULL))
 );
 -- Удаление по сроку.
 CREATE INDEX events_created ON events(created_at);
 -- Долгое ожидание ответа.
 CREATE INDEX events_blocking ON events(created_at) WHERE blocking = 1;
+
+CREATE INDEX events_resource ON events(resource) WHERE resource IS NOT NULL;
 
 -- Карточки события: одна у обычного, несколько у decision.
 CREATE TABLE event_cards (

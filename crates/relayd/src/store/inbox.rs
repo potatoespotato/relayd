@@ -9,8 +9,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::query::{event_columns, event_row, iso, parsed};
 use super::{
-    Card, DAEMON, Env, NewEvent, Result, Store, USER, bad_request, joined, locks, member, ms,
-    not_found, publish, reject, require_open, touch,
+    Card, DAEMON, Env, NewEvent, Result, Store, bad_request, joined, locks, member, ms, not_found,
+    publish, reject, require_open, touch,
 };
 
 /// Длина `subject`, который демон берёт из первой строки решения.
@@ -185,6 +185,7 @@ impl Store {
             reference: req.reference.as_deref(),
             reply_to: req.reply_to,
             blocking: req.blocking,
+            resource: None,
         };
         let id = publish(&tx, now, &event, &recipients)?;
         tx.commit()?;
@@ -219,15 +220,16 @@ impl Store {
             .collect();
         check_text(&subject, &req.body)?;
         let tx = self.conn.transaction()?;
+        joined(&tx, &req.from)?;
         require_open(&tx, channel)?;
-        let recipients = audience(&tx, channel, USER, Kind::Decision, cards)?;
+        let recipients = audience(&tx, channel, &req.from, Kind::Decision, cards)?;
         let event = NewEvent {
             channel: &channel.to_string(),
             board: channel.board(),
             epic: channel.epic(),
             card: None,
             cards,
-            from: USER,
+            from: &req.from,
             to: None,
             kind: Kind::Decision,
             scope: Some(req.scope),
@@ -236,6 +238,7 @@ impl Store {
             reference: None,
             reply_to: None,
             blocking: false,
+            resource: None,
         };
         let id = publish(&tx, now, &event, &recipients)?;
         tx.commit()?;
@@ -319,6 +322,7 @@ impl Store {
             reference,
             reply_to: Some(id),
             blocking: false,
+            resource: None,
         };
         let answer = publish(&tx, env.now, &event, std::slice::from_ref(&item.from))?;
         let next = and_next.then(|| take_next(&tx, addr, env)).transpose()?;
@@ -352,9 +356,7 @@ impl Store {
         if cancelled == 0 {
             return reject(format!("#{id}: незакрытых входящих нет, отзывать нечего"));
         }
-        if from != USER {
-            touch(&tx, &from, now)?;
-        }
+        touch(&tx, &from, now)?;
         tx.commit()?;
         Ok(cancelled)
     }

@@ -1,10 +1,9 @@
 //! Работа по времени: lease, отсутствие, долгое ожидание ответа, срок хранения.
 
-use relay_core::api::Kind;
 use relay_core::duration::human;
 use rusqlite::{Transaction, params};
 
-use super::{Env, Result, Store, journal, locks, member, ms};
+use super::{Env, Result, Store, locks, member, ms, presence};
 
 /// Системное уведомление пользователю.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,10 +49,9 @@ fn mark_absent(tx: &Transaction<'_>, env: &Env<'_>) -> Result<()> {
             params![env.now, addr],
         )?;
         let silent = human((env.now - last_seen) / 1000);
-        journal(
+        presence(
             tx,
             &member(tx, &addr)?,
-            Kind::Presence,
             &format!("отсутствует: без wait и команд {silent}"),
             env.now,
         )?;
