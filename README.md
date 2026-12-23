@@ -129,3 +129,7 @@ relay ack agent:1/docs-7 13
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+## License
+
+[MIT](LICENSE)

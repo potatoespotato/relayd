@@ -5,6 +5,7 @@ members = ["crates/relay-core", "crates/relayd", "crates/relay"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 
 [workspace.dependencies]
 axum = "0.8.9"
