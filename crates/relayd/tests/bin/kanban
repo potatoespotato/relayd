@@ -1,0 +1,4 @@
+#!/bin/sh
+# Заглушка `kanban boards --json`: отдаёт boards.json рядом с симлинком.
+[ "$*" = "boards --json" ] || { echo "kanban-заглушка: $*" >&2; exit 1; }
+cat "$(dirname "$0")/boards.json"

@@ -1,0 +1,159 @@
+//! Бинарник `relayd` как процесс: сокет, остановка, падение, цикл проверок по времени.
+
+mod common;
+
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+
+use common::{BOARD_ID, Kanband, notices, until};
+use relay_core::api::{
+    AddrRequest, BoardRef, ChannelRequest, Done, JoinRequest, Joined, Kind, Next, Published,
+    SendRequest,
+};
+use relay_core::client::{Client, ClientError};
+
+fn relayd(dir: &Path, extra: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_relayd"));
+    cmd.arg("--socket")
+        .arg(dir.join("run/relay.sock"))
+        .arg("--db")
+        .arg(dir.join("state/relay.db"))
+        .arg("--notify-command")
+        .arg(dir.join("notify"))
+        .args(extra)
+        .stderr(Stdio::null());
+    cmd
+}
+
+fn start(dir: &Path, extra: &[&str]) -> (Child, Client) {
+    let child = relayd(dir, extra).spawn().unwrap();
+    let client = Client::new(dir.join("run/relay.sock"));
+    until("relayd отвечает", || client.is_up());
+    (child, client)
+}
+
+fn open_epic(client: &Client, kanband: &Kanband) {
+    let board = Some(BoardRef {
+        board_id: BOARD_ID.into(),
+        config: kanband.config.clone(),
+        socket: kanband.socket.clone(),
+    });
+    let _: Done = client
+        .call(
+            "/channel",
+            &ChannelRequest {
+                channel: "epic:b/X".into(),
+                open: true,
+                board: board.clone(),
+            },
+        )
+        .unwrap();
+    for (addr, role) in [("orch:b/X", "orch"), ("agent:b/c-1", "agent")] {
+        let _: Joined = client
+            .call(
+                "/join",
+                &JoinRequest {
+                    addr: addr.into(),
+                    role: role.into(),
+                    channels: vec![],
+                    card: None,
+                    session: None,
+                    board: board.clone(),
+                },
+            )
+            .unwrap();
+    }
+}
+
+fn report(client: &Client) -> i64 {
+    let sent: Published = client
+        .call(
+            "/send",
+            &SendRequest {
+                from: "agent:b/c-1".into(),
+                channel: "epic:b/X".into(),
+                to: None,
+                kind: Kind::Report,
+                subject: "готово".into(),
+                body: String::new(),
+                reference: None,
+                card: Some("c-1".into()),
+                reply_to: None,
+                blocking: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(sent.recipients, ["orch:b/X"]);
+    sent.id
+}
+
+fn next(client: &Client, addr: &str) -> Result<Next, ClientError> {
+    client.call("/next", &AddrRequest { addr: addr.into() })
+}
+
+fn signal(child: &Child, name: &str) {
+    let status = Command::new("kill")
+        .args([name, &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn sigterm_exits_cleanly_and_second_instance_yields() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut child, client) = start(dir.path(), &[]);
+    let second = relayd(dir.path(), &[]).status().unwrap();
+    assert_eq!(second.code(), Some(0));
+    assert!(client.is_up(), "второй экземпляр не занял сокет первого");
+    signal(&child, "-TERM");
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    assert!(!client.socket().exists());
+}
+
+#[test]
+fn queue_and_open_item_survive_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let kanband = Kanband::start(dir.path(), &[("c-1", Some("X"))]);
+    let (mut child, client) = start(dir.path(), &[]);
+    open_epic(&client, &kanband);
+    let (first, second) = (report(&client), report(&client));
+    let taken = next(&client, "orch:b/X").unwrap();
+    assert_eq!(taken.item.unwrap().event.id, first);
+    signal(&child, "-KILL");
+    child.wait().unwrap();
+
+    let (mut child, client) = start(dir.path(), &[]);
+    let Err(ClientError::Api(refused)) = next(&client, "orch:b/X") else {
+        panic!("открытый элемент должен дать отказ");
+    };
+    assert_eq!(refused.open, Some(first));
+    let shown: relay_core::api::EventView = client
+        .call("/show", &relay_core::api::IdRequest { id: second })
+        .unwrap();
+    assert_eq!(shown.deliveries[0].state.as_str(), "new");
+    signal(&child, "-TERM");
+    child.wait().unwrap();
+}
+
+#[test]
+fn sweeper_runs_in_the_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let kanband = Kanband::start(dir.path(), &[("c-1", Some("X"))]);
+    let extra = ["--absent-after", "50ms", "--sweep-every", "10ms"];
+    let (mut child, client) = start(dir.path(), &extra);
+    open_epic(&client, &kanband);
+    report(&client);
+    until(
+        "уведомление об оркестраторе",
+        || !notices(dir.path()).is_empty(),
+    );
+    let lines = notices(dir.path());
+    assert_eq!(lines.len(), 1);
+    assert!(
+        lines[0].starts_with("orch:b/X отсутствует | входящих: 1, из них blocking: 0"),
+        "{lines:?}"
+    );
+    signal(&child, "-TERM");
+    child.wait().unwrap();
+}
