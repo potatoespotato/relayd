@@ -13,7 +13,9 @@ use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{Value, json};
 
-pub const BOARD_ID: &str = "6b02d740-0000-0000-0000-000000000001";
+pub const BOARD_ID: &str = "b";
+#[allow(dead_code)] // нужен не каждому тестовому бинарнику
+pub const TITLE: &str = "Demo";
 
 #[derive(Default)]
 struct Board {
@@ -22,11 +24,12 @@ struct Board {
     events: Vec<Value>,
 }
 
-#[allow(dead_code)] // socket и config читает только tests/daemon.rs
+#[allow(dead_code)] // поля нужны не каждому тестовому бинарнику
 pub struct Kanband {
     board: Arc<Mutex<Board>>,
     pub socket: PathBuf,
     pub config: PathBuf,
+    dir: PathBuf,
 }
 
 type Shared = State<Arc<Mutex<Board>>>;
@@ -100,20 +103,36 @@ impl Kanband {
                 axum::serve(listener, app).await.unwrap();
             });
         });
-        let boards = json!([{
-            "board_id": BOARD_ID, "title": "b", "folder": dir, "config": config,
-            "socket": socket, "repos": {}, "fields": []
-        }]);
-        std::fs::write(dir.join("boards.json"), boards.to_string()).unwrap();
         let stubs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../relayd/tests/bin");
-        for name in ["notify", "kanban"] {
-            std::os::unix::fs::symlink(stubs.join(name), dir.join(name)).unwrap();
+        for (name, stub) in [
+            ("notify", "notify"),
+            ("notify-send", "notify"),
+            ("kanban", "kanban"),
+        ] {
+            std::os::unix::fs::symlink(stubs.join(stub), dir.join(name)).unwrap();
         }
-        Self {
+        let kanband = Self {
             board,
             socket,
             config,
-        }
+            dir: dir.to_owned(),
+        };
+        kanband.show_boards(&[(BOARD_ID, TITLE)]);
+        kanband
+    }
+
+    /// Что `kanban boards --json` видит от cwd: (board_id, title). Карточки у всех досок одни.
+    pub fn show_boards(&self, boards: &[(&str, &str)]) {
+        let boards: Vec<Value> = boards
+            .iter()
+            .map(|(id, title)| {
+                json!({
+                    "board_id": id, "title": title, "folder": self.dir, "config": self.config,
+                    "socket": self.socket, "repos": {}, "fields": []
+                })
+            })
+            .collect();
+        std::fs::write(self.dir.join("boards.json"), json!(boards).to_string()).unwrap();
     }
 
     /// `kanban done` или `kanban diverge`: событие смены статуса, время — сейчас.

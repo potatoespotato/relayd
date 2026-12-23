@@ -1,14 +1,11 @@
 //! Крайние случаи: гонки, отказы, замена ожиданий, правила без отдельного критерия.
 
-use std::time::Duration;
-
-use crate::common::{A1, A2, MIN, ORCH, World, until};
+use crate::common::{A1, A2, MIN, ORCH, TITLE, World, until};
 use relay_core::api::{WaitRequest, Waited};
 use relay_core::client::Client;
 use serde_json::json;
 
 const QA: &str = "repo:back/qa";
-const BOARD_ID: &str = "6b02d740-0000-0000-0000-000000000001";
 
 #[test]
 fn event_published_while_wait_connects_is_not_missed() {
@@ -161,6 +158,11 @@ fn wait_gives_up_when_the_daemon_stays_down() {
     let wait = w.wait(&[ORCH]);
     w.stop_daemon(false);
     assert_eq!(wait.finish(), (1, String::new()));
+    assert_eq!(
+        w.spawned_daemons(),
+        [] as [u32; 0],
+        "wait сам демон не поднимает"
+    );
 }
 
 #[test]
@@ -192,7 +194,9 @@ fn lock_queue_without_wait_signals_through_the_inbox() {
     let w = World::epic_x();
     let first = w.ok(&["lock", "acquire", QA, "--holder", A1, "--lease", "5m"]);
     assert!(first.starts_with("выдана: "), "{first}");
-    let queued = w.ok(&["lock", "acquire", QA, "--holder", A2, "--lease", "1h"]);
+    let queued = w.relay(&["lock", "acquire", QA, "--holder", A2, "--lease", "1h"]);
+    assert_eq!(queued.status.code(), Some(2));
+    let queued = String::from_utf8(queued.stdout).unwrap();
     assert!(queued.starts_with("НЕ выдана, в очереди 1-й"), "{queued}");
     w.app().clock.advance(MIN * 4);
     w.ok(&["lock", "renew", QA, "--holder", A1]);
@@ -220,7 +224,8 @@ fn lock_queue_without_wait_signals_through_the_inbox() {
 fn leave_frees_locks_and_stops_delivery() {
     let w = World::epic_x();
     w.ok(&["lock", "acquire", QA, "--holder", A1]);
-    w.ok(&["lock", "acquire", QA, "--holder", A2]);
+    let queued = w.relay(&["lock", "acquire", QA, "--holder", A2]);
+    assert_eq!(queued.status.code(), Some(2));
     let kept = w.send(ORCH, "notice", "до ухода", &["--to", A1]);
     w.ok(&["leave", A1]);
     assert_eq!(w.json(&["lock", "status", QA])["holder"], A2);
@@ -292,6 +297,8 @@ fn board_decision_reaches_the_named_agents() {
     let w = World::epic_x();
     let sent = w.json(&[
         "decision",
+        "--from",
+        ORCH,
         "--channel",
         "board:b",
         "--cards",
@@ -301,14 +308,16 @@ fn board_decision_reaches_the_named_agents() {
         "--body",
         "qa заморожен\nдо пятницы",
     ]);
-    assert_eq!(sent["recipients"], json!([A2, ORCH]));
+    assert_eq!(sent["recipients"], json!([A2]));
     let got = w.next(A2);
-    assert_eq!(got["from"], "user");
+    assert_eq!(got["from"], ORCH);
     assert_eq!(got["scope"], "board");
     assert_eq!(got["subject"], "qa заморожен");
     assert_eq!(got["body"], "qa заморожен\nдо пятницы");
     let mismatch = [
         "decision",
+        "--from",
+        ORCH,
         "--channel",
         "board:b",
         "--cards",
@@ -348,13 +357,24 @@ fn next_prints_the_whole_event() {
 }
 
 #[test]
-fn board_has_one_name_in_addresses() {
+fn unknown_board_is_refused() {
     let w = World::epic_x();
-    let alias = format!("orch:{BOARD_ID}/X");
-    let (code, error) = w.fails(&["join", &alias, "--role", "orch"]);
-    assert_eq!(code, 2, "{error}");
-    let (code, _) = w.fails(&["join", "orch:ghost/X", "--role", "orch"]);
-    assert_eq!(code, 2, "доски нет ни в kanban, ни в шине");
+    assert_eq!(w.fails(&["join", "orch:ghost/X", "--role", "orch"]).0, 2);
+    assert_eq!(w.fails(&["next", "orch:ghost/X"]).0, 2);
+}
+
+#[test]
+fn broken_kanban_does_not_stop_a_known_board() {
+    let mut w = World::epic_x();
+    w.set_env("RELAY_KANBAN", "/nonexistent/kanban");
+    let next = w.relay(&["next", &format!("orch:{TITLE}/X")]);
+    assert_eq!(next.status.code(), Some(0));
+    let warning = String::from_utf8(next.stderr).unwrap();
+    assert!(
+        warning.starts_with("warning: /nonexistent/kanban: "),
+        "{warning}"
+    );
+    assert_eq!(w.fails(&["join", ORCH, "--role", "orch"]).0, 1);
 }
 
 #[test]
@@ -404,10 +424,33 @@ fn usage_errors_do_not_look_like_refusals() {
 }
 
 #[test]
-fn commands_fail_at_once_without_a_daemon() {
-    let mut w = World::epic_x();
-    w.stop_daemon(true);
-    let started = std::time::Instant::now();
-    assert_eq!(w.fails(&["next", ORCH]).0, 1);
-    assert!(started.elapsed() < Duration::from_secs(5));
+fn commands_racing_to_start_the_daemon_get_one() {
+    let w = World::without_daemon();
+    let all: Vec<_> = (0..8).map(|_| w.background(&["who"])).collect();
+    for one in all {
+        assert_eq!(one.finish(), (0, String::new()));
+    }
+    // Лишние вышли по замку базы, победитель жив и отвечает.
+    until("остался один relayd", || {
+        w.spawned_daemons().len() == 1
+    });
+    let left = w.spawned_daemons();
+    w.open_x();
+    assert_eq!(w.spawned_daemons(), left);
+}
+
+#[test]
+fn daemon_that_cannot_start_is_an_error() {
+    let mut w = World::without_daemon();
+    std::fs::write(w.path("file"), "").unwrap();
+    let socket = w.path("file/relay.sock");
+    w.set_env("RELAY_SOCKET", socket.to_str().unwrap());
+    let (code, error) = w.fails(&["next", ORCH]);
+    assert_eq!(code, 1);
+    let log = w.path("state/relayd/relayd.log");
+    let message = error["error"].as_str().unwrap();
+    assert!(
+        message.ends_with(&format!("лог: {}", log.display())),
+        "{message}"
+    );
 }

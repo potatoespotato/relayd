@@ -3,6 +3,7 @@
 #[path = "../../../relayd/tests/common/mod.rs"]
 mod stubs;
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
@@ -12,8 +13,8 @@ use relayd::{App, Clock, Config, Limits, router};
 use serde_json::Value;
 use tokio::runtime::Runtime;
 
-pub use stubs::until;
 use stubs::{Kanband, notices};
+pub use stubs::{TITLE, until};
 
 pub const MIN: Duration = Duration::from_secs(60);
 pub const DAY: Duration = Duration::from_secs(86_400);
@@ -35,7 +36,7 @@ pub struct World {
     env: Vec<(String, String)>,
 }
 
-/// Фоновая команда `relay …`, как под `run_in_background`.
+/// Фоновая команда `relay …`, как под `run_in_background`; с концом теста завершается.
 pub struct Background(Child);
 
 impl Background {
@@ -48,14 +49,21 @@ impl Background {
         until("фоновая команда вышла", || {
             !self.is_running()
         });
-        let out = self.0.wait_with_output().unwrap();
-        (
-            out.status.code().unwrap(),
-            String::from_utf8(out.stdout).unwrap(),
-        )
+        let code = self.0.wait().unwrap().code().unwrap();
+        let mut out = String::new();
+        let stdout = self.0.stdout.as_mut().unwrap();
+        stdout.read_to_string(&mut out).unwrap();
+        (code, out)
     }
 
-    pub fn kill(mut self) {
+    pub fn kill(self) {
+        drop(self);
+    }
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        // Завершённому процессу kill ничего не делает.
         self.0.kill().unwrap();
         self.0.wait().unwrap();
     }
@@ -80,6 +88,45 @@ impl World {
         };
         world.start_daemon(Duration::ZERO);
         world
+    }
+
+    /// Без демона: команды запускают настоящий `relayd`. База — в `state`, `notify-send` — заглушка.
+    pub fn without_daemon() -> Self {
+        build_relayd();
+        let mut world = Self::new();
+        world.stop_daemon(true);
+        world
+    }
+
+    /// Процессы `relayd`, которые запустили команды этого теста.
+    pub fn spawned_daemons(&self) -> Vec<u32> {
+        let socket = self.path("relay.sock").display().to_string();
+        let mut pids = Vec::new();
+        for entry in std::fs::read_dir("/proc").unwrap() {
+            let entry = entry.unwrap();
+            let Ok(pid) = entry.file_name().to_string_lossy().parse() else {
+                continue;
+            };
+            // Процесс мог завершиться между чтением /proc и cmdline.
+            let cmdline = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
+            let args: Vec<&str> = cmdline
+                .split(|b| *b == 0)
+                .filter_map(|arg| std::str::from_utf8(arg).ok())
+                .collect();
+            if args[0].ends_with("relayd") && args.contains(&socket.as_str()) {
+                pids.push(pid);
+            }
+        }
+        pids
+    }
+
+    pub fn kill_spawned(&self) {
+        for pid in self.spawned_daemons() {
+            Command::new("kill").arg(pid.to_string()).status().unwrap();
+        }
+        until("запущенный relayd вышел", || {
+            self.spawned_daemons().is_empty()
+        });
     }
 
     /// Эпик X открыт, вошли оркестратор и агенты c-1, c-2.
@@ -156,12 +203,17 @@ impl World {
     }
 
     fn command(&self, args: &[&str]) -> Command {
+        let path = std::env::var("PATH").unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_relay"));
         cmd.args(args)
             .current_dir(self.dir.path())
             .env("RELAY_SOCKET", self.path("relay.sock"))
             .env("RELAY_KANBAN", self.path("kanban"))
             .env("HOME", self.path("home"))
+            .env("XDG_STATE_HOME", self.path("state"))
+            .env("XDG_RUNTIME_DIR", self.path("run"))
+            // Папка заглушек впереди: запущенный командой relayd найдёт там notify-send.
+            .env("PATH", format!("{}:{path}", self.dir.path().display()))
             .env_remove("HC_TERMINAL_ID")
             .envs(self.env.iter().map(|(k, v)| (k, v)));
         cmd
@@ -265,7 +317,26 @@ impl Drop for World {
             daemon.app.close();
             daemon.runtime.shutdown_background();
         }
+        self.kill_spawned();
     }
+}
+
+/// `relay` ищет `relayd` рядом с собой, а `cargo test -p relay` этот бинарник не собирает.
+fn build_relayd() {
+    static BUILT: std::sync::Once = std::sync::Once::new();
+    BUILT.call_once(|| {
+        let bins = Path::new(env!("CARGO_BIN_EXE_relay")).parent().unwrap();
+        let mut cargo = Command::new(env!("CARGO"));
+        cargo
+            .args(["build", "--quiet", "--package", "relayd", "--target-dir"])
+            .arg(bins.parent().unwrap())
+            .current_dir(env!("CARGO_MANIFEST_DIR"));
+        if bins.ends_with("release") {
+            cargo.arg("--release");
+        }
+        assert!(cargo.status().unwrap().success());
+        assert!(bins.join("relayd").is_file());
+    });
 }
 
 /// Исполняемая заглушка по имени `name` в `dir` — симлинк на `notify`.

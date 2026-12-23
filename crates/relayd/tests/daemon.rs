@@ -5,7 +5,7 @@ mod common;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
-use common::{BOARD_ID, Kanband, notices, until};
+use common::{BOARD_ID, Kanband, TITLE, notices, until};
 use relay_core::api::{
     AddrRequest, BoardRef, ChannelRequest, Done, JoinRequest, Joined, Kind, Next, Published,
     SendRequest,
@@ -35,6 +35,7 @@ fn start(dir: &Path, extra: &[&str]) -> (Child, Client) {
 fn open_epic(client: &Client, kanband: &Kanband) {
     let board = Some(BoardRef {
         board_id: BOARD_ID.into(),
+        title: Some(TITLE.into()),
         config: kanband.config.clone(),
         socket: kanband.socket.clone(),
     });
@@ -109,6 +110,26 @@ fn sigterm_exits_cleanly_and_second_instance_yields() {
     signal(&child, "-TERM");
     assert_eq!(child.wait().unwrap().code(), Some(0));
     assert!(!client.socket().exists());
+}
+
+#[test]
+fn database_has_one_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut child, client) = start(dir.path(), &[]);
+    // Другой сокет, та же база: два демона не видели бы ожиданий друг друга.
+    let other = Command::new(env!("CARGO_BIN_EXE_relayd"))
+        .arg("--socket")
+        .arg(dir.path().join("other.sock"))
+        .arg("--db")
+        .arg(dir.path().join("state/relay.db"))
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(other.code(), Some(1));
+    assert!(!dir.path().join("other.sock").exists());
+    assert!(client.is_up());
+    signal(&child, "-TERM");
+    child.wait().unwrap();
 }
 
 #[test]

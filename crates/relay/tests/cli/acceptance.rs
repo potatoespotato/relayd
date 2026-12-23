@@ -1,6 +1,6 @@
 //! Критерии готовности SPEC § 8: по тесту на критерий, номер — в имени.
 
-use crate::common::{A1, A2, DAY, MIN, ORCH, World, link_stub, until};
+use crate::common::{A1, A2, DAY, MIN, ORCH, TITLE, World, link_stub, until};
 use serde_json::Value;
 
 const QA: &str = "repo:back/qa";
@@ -194,6 +194,8 @@ fn a07_epics_are_isolated_and_board_reaches_all_orchestrators() {
     let report = w.send(A1, "report", "по X", &[]);
     let decided = w.json(&[
         "decision",
+        "--from",
+        ORCH,
         "--channel",
         "epic:b/X",
         "--cards",
@@ -203,7 +205,7 @@ fn a07_epics_are_isolated_and_board_reaches_all_orchestrators() {
         "--body",
         "делаем так",
     ]);
-    assert_eq!(decided["recipients"], serde_json::json!([A1, ORCH]));
+    assert_eq!(decided["recipients"], serde_json::json!([A1]));
     assert_eq!(w.queue("orch:b/Y"), []);
     assert_eq!(w.queue("agent:b/d-1"), []);
     assert_eq!(w.queue(A2), []);
@@ -217,8 +219,7 @@ fn a07_epics_are_isolated_and_board_reaches_all_orchestrators() {
     assert_eq!(w.queue("orch:b/Y"), [(start, "new".into())]);
     assert_eq!(w.queue("agent:b/d-1"), []);
     assert_eq!(w.queue("train:b/1"), []);
-    let decision = decided["id"].as_i64().unwrap();
-    let expected = [report, decision, start].map(|id| (id, "new".to_owned()));
+    let expected = [report, start].map(|id| (id, "new".to_owned()));
     assert_eq!(w.queue(ORCH), expected);
 }
 
@@ -446,9 +447,7 @@ fn a16_herdr_makes_no_difference() {
 
     let mut herdr = World::new();
     link_stub(herdr.dir.path(), "hc");
-    let path = std::env::var("PATH").unwrap();
     herdr.set_env("HC_TERMINAL_ID", "t99");
-    herdr.set_env("PATH", &format!("{}:{path}", herdr.dir.path().display()));
     assert_eq!(scenario(&herdr), expected, "терминал herdr");
     assert!(!herdr.path("hc.log").exists(), "hc не вызывался");
 }
@@ -499,6 +498,8 @@ fn a18_unknown_card_is_refused() {
     assert_eq!(error["error"], "карточки ghost нет в kanband");
     let decision = [
         "decision",
+        "--from",
+        ORCH,
         "--channel",
         "epic:b/X",
         "--cards",
@@ -514,7 +515,7 @@ fn a18_unknown_card_is_refused() {
 }
 
 #[test]
-fn a19_closing_a_card_cancels_its_open_items() {
+fn a19_done_and_divergence_cancel_open_items() {
     let w = World::epic_x();
     let own = w.send(ORCH, "notice", "агенту", &["--to", A1]);
     let taken = w.send(A1, "question", "взят", &["--card", "c-1", "--blocking"]);
@@ -591,6 +592,9 @@ fn a21_epic_log_restores_the_history() {
     let w = World::epic_x();
     w.ok(&["channel", "open", "epic:b/Y"]);
     w.ok(&["join", "orch:b/Y", "--role", "orch"]);
+    // Трейн в канале эпика, но не участник эпика: его присутствие в хронологию не входит.
+    let train = ["join", "train:b/1", "--role", "train"];
+    w.ok(&[&train[..], &["--channel", "epic:b/X"]].concat());
     let question = w.send(
         A1,
         "question",
@@ -600,6 +604,8 @@ fn a21_epic_log_restores_the_history() {
     w.next(ORCH);
     w.ok(&[
         "decision",
+        "--from",
+        ORCH,
         "--channel",
         "epic:b/X",
         "--cards",
@@ -637,7 +643,7 @@ fn a21_epic_log_restores_the_history() {
         })
         .collect();
     // Трое ушли в отсутствие одним проходом, порядок — по адресу в БД.
-    lines[8..11].sort();
+    lines[6..9].sort();
     assert_eq!(
         lines,
         [
@@ -645,10 +651,8 @@ fn a21_epic_log_restores_the_history() {
             "presence agent:b/c-1: вошёл",
             "presence agent:b/c-2: вошёл",
             "question agent:b/c-1: формат?",
-            "decision user: JSON",
+            "decision orch:b/X: JSON",
             "answer orch:b/X: re: формат?",
-            "lock relayd: взята: repo:back/qa",
-            "lock relayd: освобождена: repo:back/qa",
             "presence agent:b/c-1: отсутствует: без wait и команд 31m",
             "presence agent:b/c-2: отсутствует: без wait и команд 31m",
             "presence orch:b/X: отсутствует: без wait и команд 31m",
@@ -659,6 +663,159 @@ fn a21_epic_log_restores_the_history() {
     assert_eq!(log[3]["deliveries"][0]["state"], "done");
     assert_eq!(log[4]["cards"], serde_json::json!(["c-1", "c-2"]));
     assert_eq!(log[5]["reply_to"], question);
-    assert_eq!(log[6]["to"], A1);
+    let by_card = w.json(&["log", "--card", "c-1"]);
+    let mut kinds = by_card.as_array().unwrap().iter().map(|e| &e["kind"]);
+    assert!(kinds.all(|kind| kind != "lock"), "{by_card}");
     assert_eq!(ids(&w.json(&["log", "--card", "c-2"])).len(), 3);
+}
+
+#[test]
+fn a22_lock_not_granted_is_exit_2_and_resource_has_a_history() {
+    let w = World::epic_x();
+    let acquire = |holder: &str| w.relay(&["--json", "lock", "acquire", QA, "--holder", holder]);
+    assert_eq!(acquire(A1).status.code(), Some(0));
+    assert_eq!(acquire(A1).status.code(), Some(0), "повтор держателя");
+    let queued = acquire(A2);
+    assert_eq!(queued.status.code(), Some(2));
+    let status: Value = serde_json::from_slice(&queued.stdout).unwrap();
+    assert_eq!(status["granted"], false);
+    assert_eq!(status["place"], 1);
+    assert_eq!(status["holder"], A1);
+    assert_eq!(status["queue"], serde_json::json!([A2]));
+
+    // Участник другой доски стоит в той же очереди.
+    w.kanband.show_boards(&[("other", "Other")]);
+    w.ok(&["join", "train:other/1", "--role", "train"]);
+    assert_eq!(acquire("train:other/1").status.code(), Some(2));
+
+    w.ok(&["lock", "release", QA, "--holder", A1]);
+    w.pass(MIN * 31);
+    w.ok(&["lock", "acquire", "stand:qa", "--holder", A1]);
+
+    let log = w.json(&["log", "--resource", QA]);
+    let events = log.as_array().unwrap().iter();
+    let history: Vec<(&str, &str)> = events
+        .map(|e| (e["subject"].as_str().unwrap(), e["to"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        history,
+        [
+            ("взята: repo:back/qa", A1),
+            ("освобождена: repo:back/qa", A1),
+            ("выдана: repo:back/qa", A2),
+            ("утрачена по lease: repo:back/qa", A2),
+            ("выдана: repo:back/qa", "train:other/1"),
+        ]
+    );
+}
+
+#[test]
+fn a23_decision_goes_to_the_named_agents_not_to_its_publisher() {
+    let w = World::epic_x();
+    let decision = |from: &str| {
+        w.relay(&[
+            "--json",
+            "decision",
+            "--from",
+            from,
+            "--channel",
+            "epic:b/X",
+            "--cards",
+            "c-1",
+            "--scope",
+            "card",
+            "--body",
+            "делаем так",
+        ])
+    };
+    w.app().clock.advance(MIN * 10);
+    let sent = decision(ORCH);
+    assert_eq!(sent.status.code(), Some(0));
+    let sent: Value = serde_json::from_slice(&sent.stdout).unwrap();
+    assert_eq!(sent["recipients"], serde_json::json!([A1]));
+    assert_eq!(w.queue(ORCH), []);
+    assert_eq!(w.queue(A2), []);
+    let got = w.next(A1);
+    assert_eq!(got["id"], sent["id"]);
+    assert_eq!(got["kind"], "decision");
+    assert_eq!(got["from"], ORCH);
+    // Команда — признак присутствия: с неё прошло 25 минут, с join — 35.
+    w.pass(MIN * 25);
+    let who = w.json(&["who"]);
+    let absent = |addr: &str| {
+        let mut all = who.as_array().unwrap().iter();
+        all.find(|p| p["addr"] == addr).unwrap()["absent"].clone()
+    };
+    assert_eq!((absent(ORCH), absent(A2)), (false.into(), true.into()));
+
+    assert_eq!(
+        decision(A1).status.code(),
+        Some(1),
+        "агент решений не публикует"
+    );
+}
+
+#[test]
+fn a24_title_and_board_id_are_one_board() {
+    let w = World::epic_x();
+    let titled = format!("orch:{TITLE}/X");
+    let joined = w.json(&["join", &titled, "--role", "orch", "--session", "s2"]);
+    assert_eq!(joined["addr"], ORCH);
+    assert_eq!(
+        joined["channels"],
+        serde_json::json!(["epic:b/X", "board:b"])
+    );
+    let channel = format!("epic:{TITLE}/X");
+    let agent = format!("agent:{TITLE}/c-1");
+    let id = w.send(&agent, "question", "q", &["--channel", &channel]);
+    assert_eq!(w.queue(ORCH), [(id, "new".into())]);
+
+    // Вне папки проекта title переводит демон.
+    w.kanband.show_boards(&[]);
+    assert_eq!(w.next_id(&titled), id);
+    assert_eq!(w.fails(&["next", ORCH]).1["open"], id);
+    w.ok(&["answer", &id.to_string(), "--from", &titled, "--body", "a"]);
+    let wait = w.background(&["wait", &agent]);
+    assert_eq!(wait.finish(), (0, "inbox: 1 new, top=answer\n".into()));
+    assert_eq!(w.queue(&agent).len(), 1);
+    let log = ["log", "--epic", &format!("{TITLE}/X")];
+    assert_eq!(w.json(&log), w.json(&["log", "--epic", "b/X"]));
+    assert_eq!(w.json(&["who"]).as_array().unwrap().len(), 3);
+
+    // Вторая доска с тем же title: от её папки title — она, вне папки — отказ.
+    w.kanband.show_boards(&[("b2", TITLE)]);
+    w.ok(&["channel", "open", &channel]);
+    assert_eq!(
+        w.json(&["join", &titled, "--role", "orch"])["addr"],
+        "orch:b2/X"
+    );
+    w.kanband.show_boards(&[]);
+    let (code, error) = w.fails(&["next", &titled]);
+    assert_eq!(code, 2);
+    let expected = format!("досок с title '{TITLE}' несколько, укажи board_id: b, b2");
+    assert_eq!(error["error"], expected);
+    assert_eq!(w.next(ORCH)["empty"], true);
+    assert_eq!(w.next("orch:b2/X")["empty"], true);
+    // Обе видны от cwd — тот же отказ.
+    w.kanband.show_boards(&[("b", TITLE), ("b2", TITLE)]);
+    let (code, error) = w.fails(&["next", &titled]);
+    assert_eq!((code, &error["error"]), (2, &Value::from(expected)));
+}
+
+#[test]
+fn a25_relay_starts_the_daemon() {
+    let w = World::without_daemon();
+    assert_eq!(w.spawned_daemons(), [] as [u32; 0]);
+    w.open_x();
+    let first = w.spawned_daemons();
+    assert_eq!(first.len(), 1);
+    let id = w.send(A1, "report", "r", &[]);
+    assert_eq!(w.spawned_daemons(), first, "работающий демон не меняется");
+    assert!(w.path("state/relayd/relay.db").is_file());
+
+    w.kill_spawned();
+    assert_eq!(w.next_id(ORCH), id, "новый демон — та же база");
+    let second = w.spawned_daemons();
+    assert_eq!(second.len(), 1);
+    assert_ne!(second, first);
 }
