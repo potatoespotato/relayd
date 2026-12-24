@@ -3,6 +3,7 @@
 mod board;
 mod daemon;
 mod output;
+mod reference;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -14,8 +15,8 @@ use relay_core::api::{
     AckRequest, AcquireRequest, Acquired, AddrRequest, AnswerRequest, Board, BoardsRequest,
     CancelRequest, ChannelRequest, Closed, DecisionRequest, DeliveryState, Done, ErrorKind,
     EventView, FeedItem, FeedRequest, IdRequest, JoinRequest, Joined, Kind, LockRequest,
-    LockStatus, LogRequest, Next, Participant, Published, ResourceRequest, Scope, SendRequest,
-    WaitRequest, Waited, WhoRequest,
+    LockStatus, LogRequest, Next, OnHold, Participant, Published, ResourceRequest, Scope,
+    SendRequest, WaitRequest, Waited, WhoRequest,
 };
 use relay_core::client::{Client, ClientError, default_socket};
 use relay_core::{Addr, Channel, duration};
@@ -93,6 +94,16 @@ enum Cmd {
         #[arg(long)]
         next: bool,
     },
+    /// Отложить question, assessment, report до ответа пользователя; закрыть потом через answer.
+    Hold {
+        /// Свой адрес: orch:<board>/<epic>, agent:<board>/<card>, train:<board>/<n>.
+        addr: String,
+        /// Событие, взятое через next.
+        id: i64,
+        /// Сразу взять следующее.
+        #[arg(long)]
+        next: bool,
+    },
     /// Ответить на question, assessment, report и закрыть его.
     Answer {
         /// Событие, взятое через next.
@@ -118,9 +129,10 @@ enum Cmd {
         /// epic:<board>/<epic>, board:<board> или direct:<адрес>.
         #[arg(long)]
         channel: String,
-        /// Один адресат, в том числе другой агент; без него — оркестраторы канала.
-        #[arg(long)]
-        to: Option<String>,
+        /// Адресаты, в том числе другие агенты; без них — оркестраторы канала. Ответ одного
+        /// закрывает вопрос у всех.
+        #[arg(long, num_args = 1..)]
+        to: Vec<String>,
         /// assessment, question, report или notice.
         #[arg(long)]
         kind: Kind,
@@ -223,7 +235,7 @@ enum ChannelAction {
 
 #[derive(Args)]
 struct Held {
-    /// Имя ресурса, например repo:relayd/main.
+    /// Имя ресурса: repo:relayd/main; ресурс доски — board:<board>/merge-train.
     resource: String,
     /// Свой адрес.
     #[arg(long)]
@@ -363,10 +375,17 @@ impl Ctx {
     /// `ack` и `answer`: с `--next` вывод — как у `next`.
     fn close<Req: Serialize>(&self, route: &str, request: &Req) -> Outcome {
         let closed: Closed = self.client.call(route, request)?;
-        match &closed.next {
-            Some(next) => self.print(next, output::next),
+        match closed.next {
+            Some(next) => self.print_next(next),
             None => self.print(&closed, output::closed),
         }
+    }
+
+    fn print_next(&self, mut next: Next) -> Outcome {
+        if let Some(item) = &mut next.item {
+            reference::check(&mut item.event);
+        }
+        self.print(&next, output::next)
     }
 }
 
@@ -442,9 +461,7 @@ fn run(cli: Cli) -> Outcome {
                 card,
                 session,
             };
-            ctx.call("/join", &request, |j: &Joined| {
-                format!("{} вошёл: {}", j.addr, j.channels.join(", "))
-            })
+            ctx.call("/join", &request, |j: &Joined| output::joined(j))
         }
         Cmd::Leave { addr } => {
             let addr = ctx.boards.addr(&addr)?;
@@ -471,11 +488,19 @@ fn run(cli: Cli) -> Outcome {
         }
         Cmd::Next { addr } => {
             let addr = ctx.boards.addr(&addr)?;
-            ctx.call("/next", &AddrRequest { addr }, |n: &Next| output::next(n))
+            ctx.print_next(ctx.client.call("/next", &AddrRequest { addr })?)
         }
         Cmd::Ack { addr, id, next } => {
             let addr = ctx.boards.addr(&addr)?;
             ctx.close("/ack", &AckRequest { addr, id, next })
+        }
+        Cmd::Hold { addr, id, next } => {
+            let addr = ctx.boards.addr(&addr)?;
+            let held: OnHold = ctx.client.call("/hold", &AckRequest { addr, id, next })?;
+            match held.next {
+                Some(next) => ctx.print_next(next),
+                None => ctx.print(&held, |h| format!("#{} отложено", h.held)),
+            }
         }
         Cmd::Answer {
             id,
@@ -484,11 +509,13 @@ fn run(cli: Cli) -> Outcome {
             reference,
             next,
         } => {
+            let reference = absolute(reference)?;
             let request = AnswerRequest {
                 id,
                 from: ctx.boards.addr(&from)?,
                 body,
-                reference: absolute(reference)?,
+                ref_hash: reference.as_deref().and_then(reference::hash),
+                reference,
                 next,
             };
             ctx.close("/answer", &request)
@@ -505,14 +532,19 @@ fn run(cli: Cli) -> Outcome {
             reply_to,
             blocking,
         } => {
+            let reference = absolute(reference)?;
             let request = SendRequest {
                 from: ctx.boards.addr(&from)?,
                 channel: ctx.boards.channel(&channel)?,
-                to: ctx.named(to, Boards::addr)?,
+                to: to
+                    .iter()
+                    .map(|addr| ctx.boards.addr(addr))
+                    .collect::<Result<_, _>>()?,
                 kind,
                 subject,
                 body,
-                reference: absolute(reference)?,
+                ref_hash: reference.as_deref().and_then(reference::hash),
+                reference,
                 card,
                 reply_to,
                 blocking,
@@ -541,7 +573,11 @@ fn run(cli: Cli) -> Outcome {
             };
             ctx.call("/decision", &request, |p: &Published| output::published(p))
         }
-        Cmd::Show { id } => ctx.call("/show", &IdRequest { id }, |v: &EventView| output::view(v)),
+        Cmd::Show { id } => {
+            let mut view: EventView = ctx.client.call("/show", &IdRequest { id })?;
+            reference::check(&mut view.event);
+            ctx.print(&view, output::view)
+        }
         Cmd::Feed {
             addr,
             from,
@@ -580,7 +616,7 @@ fn run(cli: Cli) -> Outcome {
             let request = LogRequest {
                 card: ctx.named(card, Boards::scoped)?,
                 epic: ctx.named(epic, Boards::scoped)?,
-                resource,
+                resource: ctx.named(resource, Boards::resource)?,
             };
             ctx.call("/log", &request, |all: &Vec<EventView>| {
                 output::lines(all, output::view)
@@ -598,7 +634,7 @@ fn lock(ctx: &Ctx, action: LockAction) -> Outcome {
             reconnect_for,
         } => {
             let request = AcquireRequest {
-                resource: held.resource,
+                resource: ctx.boards.resource(&held.resource)?,
                 holder: ctx.boards.addr(&held.holder)?,
                 wait,
                 lease_ms: millis(lease),
@@ -614,6 +650,7 @@ fn lock(ctx: &Ctx, action: LockAction) -> Outcome {
             return Ok(ExitCode::from(if state.granted { 0 } else { REJECTED }));
         }
         LockAction::Status { resource } => {
+            let resource = ctx.boards.resource(&resource)?;
             let request = ResourceRequest { resource };
             return ctx.call("/lock/status", &request, |s: &LockStatus| output::lock(s));
         }
@@ -621,7 +658,7 @@ fn lock(ctx: &Ctx, action: LockAction) -> Outcome {
         LockAction::Renew { held, lease } => (held, lease, false),
     };
     let request = LockRequest {
-        resource: held.resource,
+        resource: ctx.boards.resource(&held.resource)?,
         holder: ctx.boards.addr(&held.holder)?,
         lease_ms: millis(lease),
     };

@@ -22,6 +22,11 @@ impl Store {
         let lease = lease_ms.unwrap_or(ms(env.limits.lock_lease));
         let current = holder(&tx, resource)?;
         let already = current.as_deref() == Some(addr);
+        let other_session = if already {
+            other_session(&tx, resource)?
+        } else {
+            None
+        };
         match current {
             None => {
                 grant(&tx, resource, addr, lease, env)?;
@@ -46,6 +51,7 @@ impl Store {
         tx.commit()?;
         Ok(Acquired {
             already,
+            other_session,
             ..acquired(status, addr)
         })
     }
@@ -105,6 +111,7 @@ pub fn acquired(status: LockStatus, addr: &str) -> Acquired {
     Acquired {
         granted: status.holder.as_deref() == Some(addr),
         already: false,
+        other_session: None,
         place: status.queue.iter().position(|a| a == addr).map(|i| i + 1),
         status,
     }
@@ -153,6 +160,19 @@ fn holder(conn: &Connection, resource: &str) -> Result<Option<String>> {
         .optional()?)
 }
 
+/// Сессия, взявшая блокировку, если под адресом держателя теперь другая: это перезапуск либо
+/// второй участник с тем же адресом. Отличить их демон не может, поэтому только сообщает.
+fn other_session(conn: &Connection, resource: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT l.session FROM locks l JOIN participants p ON p.addr = l.holder
+             WHERE l.resource = ?1 AND l.session <> p.session",
+            [resource],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 fn status(conn: &Connection, resource: &str) -> Result<LockStatus> {
     let held = conn
         .query_row(
@@ -187,8 +207,8 @@ fn grant(
     env: &Env<'_>,
 ) -> Result<()> {
     tx.execute(
-        "INSERT INTO locks (resource, holder, acquired_at, lease_until, lease_ms)
-         VALUES (?1, ?2, ?3, ?3 + ?4, ?4)",
+        "INSERT INTO locks (resource, holder, acquired_at, lease_until, lease_ms, session)
+         VALUES (?1, ?2, ?3, ?3 + ?4, ?4, (SELECT session FROM participants WHERE addr = ?2))",
         params![resource, addr, env.now, lease_ms],
     )?;
     Ok(())

@@ -6,14 +6,14 @@ use relay_core::api::{
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use super::{Env, Result, Store, not_found};
+use super::{Env, Result, Store, inbox, not_found};
 
 /// Время наружу — RFC 3339, UTC.
 pub(super) fn iso(column: &str) -> String {
     format!("strftime('%Y-%m-%dT%H:%M:%fZ', {column} / 1000.0, 'unixepoch')")
 }
 
-const EVENT_COLUMNS: usize = 16;
+const EVENT_COLUMNS: usize = 18;
 
 /// Колонки для `event_row`; таблица `events` — под именем `e`.
 pub(super) fn event_columns() -> String {
@@ -21,8 +21,9 @@ pub(super) fn event_columns() -> String {
         "e.id, {}, e.channel, e.kind, e.from_addr, e.to_addr, e.board, e.epic, e.card,
          CASE e.kind WHEN 'decision' THEN
            (SELECT group_concat(card, char(10)) FROM event_cards WHERE event_id = e.id) END,
-         e.scope, e.subject, e.body, e.ref, e.reply_to, e.blocking",
-        iso("e.created_at")
+         e.scope, e.subject, e.body, e.ref, e.reply_to, e.blocking, e.ref_hash, {}",
+        iso("e.created_at"),
+        iso("e.cancelled_at")
     )
 }
 
@@ -56,8 +57,11 @@ pub(super) fn event_row(row: &Row<'_>) -> rusqlite::Result<Event> {
         subject: row.get(11)?,
         body: row.get(12)?,
         reference: row.get(13)?,
+        ref_hash: row.get(16)?,
+        ref_state: None,
         reply_to: row.get(14)?,
         blocking: row.get(15)?,
+        cancelled_at: row.get(17)?,
     })
 }
 
@@ -208,8 +212,14 @@ impl Store {
                 state,
                 session: r.get(2)?,
                 last_seen: r.get(3)?,
+                held: Vec::new(),
             })
         })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        rows.map(|participant| {
+            let mut participant = participant?;
+            participant.held = inbox::held(&self.conn, &participant.addr)?;
+            Ok(participant)
+        })
+        .collect()
     }
 }

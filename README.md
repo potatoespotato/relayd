@@ -115,10 +115,11 @@ relay ack agent:1/docs-7 13
 | `join`, `leave` | enter and leave the bus; the inbox stays |
 | `wait` | block until the inbox has something |
 | `next`, `ack`, `answer` | take one message and close it |
-| `send` | publish an assessment, question, report or notice; `--to` names one recipient |
+| `hold` | set a question aside until the user answers; `next` goes on |
+| `send` | publish an assessment, question, report or notice; `--to` names one or more recipients |
 | `cancel` | take back your own message |
-| `decision` | publish the user's decision to the agents of the named cards |
-| `lock acquire\|release\|renew\|status` | locks for shared resources |
+| `decision` | publish the user's decision to the agents of the named cards, including those who join later |
+| `lock acquire\|release\|renew\|status` | locks for shared resources; `board:<board>/<name>` is one lock under any name of the board |
 | `who`, `feed`, `show`, `log` | participants, inboxes, one message, history |
 
 `--json` works with every command. CLI messages and `--help` are in Russian.

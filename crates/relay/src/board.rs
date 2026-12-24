@@ -91,4 +91,12 @@ impl Boards {
             None => Ok(text.to_owned()),
         }
     }
+
+    /// `board:<board>/<ресурс>`; прочие имена — как есть.
+    pub fn resource(&self, text: &str) -> Result<String, Failure> {
+        match text.strip_prefix("board:") {
+            Some(rest) => Ok(format!("board:{}", self.scoped(rest)?)),
+            None => Ok(text.to_owned()),
+        }
+    }
 }

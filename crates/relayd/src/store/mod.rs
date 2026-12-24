@@ -132,6 +132,7 @@ struct NewEvent<'a> {
     subject: &'a str,
     body: &'a str,
     reference: Option<&'a str>,
+    ref_hash: Option<&'a str>,
     reply_to: Option<i64>,
     blocking: bool,
     /// Только у `lock`.
@@ -347,6 +348,7 @@ impl Store {
         Ok(())
     }
 
+    /// Ответ — сколько входящих ждёт вошедшего.
     pub fn join(
         &mut self,
         addr: &Addr,
@@ -354,7 +356,7 @@ impl Store {
         session: Option<&str>,
         channels: &[Channel],
         now: i64,
-    ) -> Result<()> {
+    ) -> Result<i64> {
         let tx = self.conn.transaction()?;
         let name = addr.to_string();
         let card = (addr.role == Role::Agent).then_some(addr.name.as_str());
@@ -371,7 +373,8 @@ impl Store {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'joined', ?7)
              ON CONFLICT (addr) DO UPDATE SET
                epic = excluded.epic, session = excluded.session, state = 'joined',
-               last_seen = excluded.last_seen, absent_since = NULL, absence_notified = 0",
+               last_seen = excluded.last_seen, absent_since = NULL, absence_notified = 0,
+               left_at = NULL",
             params![
                 name,
                 addr.role.as_str(),
@@ -400,6 +403,9 @@ impl Store {
                 [&channel.to_string(), &name],
             )?;
         }
+        if let Some(card) = card {
+            missed_decisions(&tx, &name, &addr.board, card)?;
+        }
         let subject = match session {
             Some(s) => format!("вошёл, сессия {s}"),
             None => "вошёл".to_owned(),
@@ -409,8 +415,9 @@ impl Store {
             presence(&tx, &who, "вернулся", now)?;
         }
         presence(&tx, &who, &subject, now)?;
+        let new = inbox::count_new(&tx, &name)?;
         tx.commit()?;
-        Ok(())
+        Ok(new)
     }
 
     /// Уход добровольный: блокировки участника отдаются сразу, очередь входящих остаётся.
@@ -423,9 +430,9 @@ impl Store {
         }
         locks::drop_all(&tx, &who, env)?;
         tx.execute(
-            "UPDATE participants SET state = 'left', absent_since = NULL, absence_notified = 0
-             WHERE addr = ?1",
-            [addr],
+            "UPDATE participants SET state = 'left', left_at = ?2, absent_since = NULL,
+               absence_notified = 0 WHERE addr = ?1",
+            params![addr, env.now],
         )?;
         presence(&tx, &who, "вышел", env.now)?;
         tx.commit()?;
@@ -444,6 +451,26 @@ impl Store {
     pub fn require_joined(&self, addr: &str) -> Result<()> {
         joined(&self.conn, addr).map(|_| ())
     }
+}
+
+/// Решения о карточке агента, опубликованные, пока его не было в шине. Уже выданные ему, в том
+/// числе закрытые, второй раз не приходят: запись `deliveries` о них есть.
+fn missed_decisions(tx: &Transaction<'_>, addr: &str, board: &str, card: &str) -> Result<()> {
+    let whole_board = Channel::Board {
+        board: board.to_owned(),
+    };
+    tx.execute(
+        "INSERT INTO deliveries (event_id, recipient, state)
+         SELECT e.id, ?1, 'new' FROM event_cards c
+         JOIN events e ON e.id = c.event_id
+         JOIN channels ch ON ch.name = e.channel AND ch.state = 'open'
+         WHERE c.card = ?2 AND e.board = ?3 AND e.kind = 'decision' AND e.cancelled_at IS NULL
+           AND (e.channel = ?4
+             OR EXISTS (SELECT 1 FROM members m WHERE m.channel = e.channel AND m.addr = ?1))
+         ON CONFLICT DO NOTHING",
+        params![addr, card, board, whole_board.to_string()],
+    )?;
+    Ok(())
 }
 
 fn touch(tx: &Transaction<'_>, addr: &str, now: i64) -> Result<()> {
@@ -515,8 +542,8 @@ fn require_open(conn: &Connection, channel: &Channel) -> Result<()> {
 fn publish(tx: &Transaction<'_>, now: i64, e: &NewEvent<'_>, recipients: &[String]) -> Result<i64> {
     tx.execute(
         "INSERT INTO events (created_at, channel, board, epic, card, from_addr, to_addr, kind,
-           scope, subject, body, ref, reply_to, blocking, resource)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+           scope, subject, body, ref, reply_to, blocking, resource, ref_hash)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             now,
             e.channel,
@@ -532,7 +559,8 @@ fn publish(tx: &Transaction<'_>, now: i64, e: &NewEvent<'_>, recipients: &[Strin
             e.reference,
             e.reply_to,
             e.blocking,
-            e.resource
+            e.resource,
+            e.ref_hash
         ],
     )?;
     let id = tx.last_insert_rowid();
@@ -592,6 +620,7 @@ fn about(
         subject,
         body: "",
         reference: None,
+        ref_hash: None,
         reply_to: None,
         blocking: false,
         resource,
@@ -604,22 +633,20 @@ fn about(
 mod tests {
     use super::*;
 
+    const SEED: &str = "
+        INSERT INTO boards VALUES (1, 'b', NULL, '/f', '/c', '/s', 0);
+        INSERT INTO participants (addr, role, board, state, last_seen)
+          VALUES ('orch:1/X', 'orch', 1, 'joined', 0);
+        INSERT INTO events (created_at, channel, board, from_addr, kind, subject, body, blocking)
+          VALUES (0, 'epic:1/X', 1, 'agent:1/c', 'report', 's', '', 0),
+                 (0, 'epic:1/X', 1, 'agent:1/c', 'report', 's', '', 0);
+        INSERT INTO deliveries (event_id, recipient, state, taken_at)
+          VALUES (1, 'orch:1/X', 'taken', 1), (2, 'orch:1/X', 'new', NULL);";
+
     fn seeded() -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("r.db")).unwrap();
-        store
-            .conn
-            .execute_batch(
-                "INSERT INTO boards VALUES (1, 'b', NULL, '/f', '/c', '/s', 0);
-                 INSERT INTO participants (addr, role, board, state, last_seen)
-                   VALUES ('orch:1/X', 'orch', 1, 'joined', 0);
-                 INSERT INTO events (created_at, channel, board, from_addr, kind, subject, body, blocking)
-                   VALUES (0, 'epic:1/X', 1, 'agent:1/c', 'report', 's', '', 0),
-                          (0, 'epic:1/X', 1, 'agent:1/c', 'report', 's', '', 0);
-                 INSERT INTO deliveries (event_id, recipient, state, taken_at)
-                   VALUES (1, 'orch:1/X', 'taken', 1), (2, 'orch:1/X', 'new', NULL);",
-            )
-            .unwrap();
+        store.conn.execute_batch(SEED).unwrap();
         (dir, store)
     }
 
@@ -667,8 +694,37 @@ mod tests {
             err,
             StoreError::TooNew {
                 found: 99,
-                known: 1
+                known: 2
             }
         ));
+    }
+
+    /// База первой версии с открытым элементом: данные на месте, правило одного элемента действует.
+    #[test]
+    fn first_version_is_migrated_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("r.db");
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(MIGRATIONS[0]).unwrap();
+        old.execute_batch(SEED).unwrap();
+        old.pragma_update(None, "user_version", 1).unwrap();
+        drop(old);
+        let store = Store::open(&path).unwrap();
+        let taken: i64 = store
+            .conn
+            .query_row(
+                "SELECT event_id FROM deliveries WHERE state = 'taken' AND held_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(taken, 1);
+        let take_second = "UPDATE deliveries SET state = 'taken', taken_at = 1 WHERE event_id = 2";
+        assert!(store.conn.execute(take_second, []).is_err());
+        store
+            .conn
+            .execute("UPDATE deliveries SET held_at = 1 WHERE event_id = 1", [])
+            .unwrap();
+        store.conn.execute(take_second, []).unwrap();
     }
 }

@@ -74,11 +74,12 @@ fn report(client: &Client) -> i64 {
             &SendRequest {
                 from: "agent:1/c-1".into(),
                 channel: "epic:1/X".into(),
-                to: None,
+                to: Vec::new(),
                 kind: Kind::Report,
                 subject: "готово".into(),
                 body: String::new(),
                 reference: None,
+                ref_hash: None,
                 card: Some("c-1".into()),
                 reply_to: None,
                 blocking: false,

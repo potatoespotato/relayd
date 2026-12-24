@@ -9,6 +9,7 @@
 //! | `/wait` | `WaitRequest` | `Waited` (держит соединение) |
 //! | `/next` | `AddrRequest` | `Next` |
 //! | `/ack` | `AckRequest` | `Closed` |
+//! | `/hold` | `AckRequest` | `OnHold` |
 //! | `/answer` | `AnswerRequest` | `Closed` |
 //! | `/send` | `SendRequest` | `Published` |
 //! | `/decision` | `DecisionRequest` | `Published` |
@@ -89,6 +90,14 @@ text_enum!(DeliveryState {
     Cancelled = "cancelled",
 });
 
+text_enum!(
+    /// Что стало с файлом `ref` после отправки.
+    RefState {
+        Changed = "changed",
+        Missing = "missing",
+    }
+);
+
 text_enum!(Scope {
     Card = "card",
     Epic = "epic",
@@ -149,6 +158,9 @@ pub struct JoinRequest {
 pub struct Joined {
     pub addr: String,
     pub channels: Vec<String>,
+    /// Входящие, которые ждут вошедшего.
+    #[serde(default)]
+    pub new: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -234,8 +246,17 @@ pub struct Event {
     pub body: String,
     #[serde(rename = "ref")]
     pub reference: Option<String>,
+    /// SHA-256 файла `ref` при отправке.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_hash: Option<String>,
+    /// Заполняет CLI в `next` и `show`: демон чужие файлы не читает.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_state: Option<RefState>,
     pub reply_to: Option<i64>,
     pub blocking: bool,
+    /// Отозвано отправителем.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelled_at: Option<String>,
 }
 
 /// Событие из очереди; `waited` — секунды с публикации.
@@ -244,6 +265,9 @@ pub struct Item {
     #[serde(flatten)]
     pub event: Event,
     pub waited: i64,
+    /// Только у `report`: решения, которые автор получил после отправки.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions_after: Vec<i64>,
 }
 
 /// Ответ `next`: событие либо `empty: true`.
@@ -255,6 +279,12 @@ pub struct Next {
     pub item: Option<Item>,
     pub queue: Queue,
     pub stale: Vec<Stale>,
+    /// Отложенные командой `hold`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<i64>,
+    /// Агенты, вышедшие после предыдущего `next` оркестратора.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -271,6 +301,7 @@ pub struct AnswerRequest {
     pub body: String,
     #[serde(rename = "ref")]
     pub reference: Option<String>,
+    pub ref_hash: Option<String>,
     pub next: bool,
 }
 
@@ -284,16 +315,27 @@ pub struct Closed {
     pub next: Option<Next>,
 }
 
+/// Итог `hold`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct OnHold {
+    pub held: i64,
+    /// Заполнено при `--next`.
+    pub next: Option<Next>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SendRequest {
     pub from: String,
     pub channel: String,
-    pub to: Option<String>,
+    /// Пусто — получателей задаёт правило канала.
+    #[serde(default)]
+    pub to: Vec<String>,
     pub kind: Kind,
     pub subject: String,
     pub body: String,
     #[serde(rename = "ref")]
     pub reference: Option<String>,
+    pub ref_hash: Option<String>,
     pub card: Option<String>,
     pub reply_to: Option<i64>,
     pub blocking: bool,
@@ -312,6 +354,16 @@ pub struct DecisionRequest {
 pub struct Published {
     pub id: i64,
     pub recipients: Vec<String>,
+    /// Незакрытые события от этих получателей в очереди отправителя.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub crossed: Vec<Crossed>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Crossed {
+    pub id: i64,
+    pub kind: Kind,
+    pub from: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -370,6 +422,9 @@ pub struct Participant {
     /// Открыт ли `relay wait`.
     pub waiting: bool,
     pub absent: bool,
+    /// Отложенные командой `hold`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<i64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -408,6 +463,9 @@ pub struct Acquired {
     pub granted: bool,
     /// Адрес держал блокировку и до этого вызова.
     pub already: bool,
+    /// Блокировку этого адреса взяла другая сессия: она и названа.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_session: Option<String>,
     /// Место в очереди с 1, если не выдана.
     pub place: Option<usize>,
     #[serde(flatten)]
@@ -463,6 +521,8 @@ mod tests {
             item: None,
             queue: Queue { new: 0 },
             stale: vec![],
+            held: vec![],
+            left: vec![],
         };
         let text = serde_json::to_string(&next).unwrap();
         assert_eq!(text, r#"{"empty":true,"queue":{"new":0},"stale":[]}"#);

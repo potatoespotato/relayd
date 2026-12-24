@@ -267,6 +267,23 @@ impl App {
         }
     }
 
+    /// Имя ресурса. `board:<board>/<имя>` принадлежит доске: она приводится к `id`, иначе один
+    /// ресурс под разными именами доски дал бы независимые блокировки. Прочие имена — как есть.
+    pub fn resource(&self, text: &str) -> Result<String, ApiError> {
+        let Some(rest) = text.strip_prefix("board:") else {
+            return Ok(text.to_owned());
+        };
+        match rest.split_once('/') {
+            Some((board, name)) if !board.is_empty() && !name.is_empty() => {
+                let board = self.read(|store, _| store.resolve_board(board))?;
+                Ok(format!("board:{board}/{name}"))
+            }
+            _ => Err(bad_request(format!(
+                "'{text}': ожидается board:<board>/<ресурс>"
+            ))),
+        }
+    }
+
     pub fn card(self: &Arc<Self>, board: &str, id: &str) -> Result<Card, ApiError> {
         kanband::card(&self.board(board, None)?.reference, id)
     }

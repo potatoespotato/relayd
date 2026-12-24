@@ -1,7 +1,8 @@
 //! Схема хранилища. Время — миллисекунды с эпохи: ранг и пороги считаются в SQL.
 
 /// Миграции по порядку; `PRAGMA user_version` = число применённых.
-pub const MIGRATIONS: &[&str] = &[r#"
+pub const MIGRATIONS: &[&str] = &[
+    r#"
 -- Во всех таблицах доска — id, в том числе внутри адресов и имён каналов. board_id — ключ доски
 -- в kanband, title — псевдоним на входе, может повторяться. seq — курсор kanband /events.
 -- AUTOINCREMENT: id удалённой доски не достаётся новой.
@@ -124,4 +125,22 @@ CREATE TABLE lock_queue (
   lease_ms INTEGER NOT NULL,
   UNIQUE (resource, addr)
 );
-"#];
+"#,
+    r#"
+-- Хеш файла ref при отправке: получатель видит, что файл с тех пор изменён.
+ALTER TABLE events ADD COLUMN ref_hash TEXT;
+-- Отозвано отправителем: вошедшему позже не выдаётся.
+ALTER TABLE events ADD COLUMN cancelled_at INTEGER;
+-- Отложено командой hold: состояние остаётся taken, но next не держит.
+ALTER TABLE deliveries ADD COLUMN held_at INTEGER;
+DROP INDEX deliveries_one_taken;
+CREATE UNIQUE INDEX deliveries_one_taken ON deliveries(recipient)
+  WHERE state = 'taken' AND held_at IS NULL;
+-- Кто вышел после предыдущего next оркестратора.
+ALTER TABLE participants ADD COLUMN left_at INTEGER;
+ALTER TABLE participants ADD COLUMN next_at INTEGER;
+-- Сессия, которой выдана блокировка: другая сессия того же адреса получает предупреждение.
+ALTER TABLE locks ADD COLUMN session TEXT;
+UPDATE locks SET session = (SELECT session FROM participants WHERE addr = holder);
+"#,
+];

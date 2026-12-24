@@ -15,8 +15,8 @@ use relay_core::api::{
     AckRequest, AcquireRequest, Acquired, AddrRequest, AnswerRequest, ApiError, Board,
     BoardsRequest, CancelRequest, ChannelRequest, Closed, DecisionRequest, Done, ErrorKind,
     EventView, FeedItem, FeedRequest, IdRequest, JoinRequest, Joined, LockRequest, LockStatus,
-    LogRequest, Next, Participant, Published, ResourceRequest, SendRequest, WaitRequest, Waited,
-    WhoRequest,
+    LogRequest, Next, OnHold, Participant, Published, ResourceRequest, SendRequest, WaitRequest,
+    Waited, WhoRequest,
 };
 use relay_core::{Addr, Channel, Role};
 use serde_json::json;
@@ -59,6 +59,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/wait", post(wait))
         .route("/next", post(next))
         .route("/ack", post(ack))
+        .route("/hold", post(hold))
         .route("/answer", post(answer))
         .route("/send", post(send))
         .route("/decision", post(decision))
@@ -171,13 +172,14 @@ async fn join(State(app): State<Arc<App>>, Json(req): Json<JoinRequest>) -> Repl
             }
         }
         let addr = Addr { board, ..given };
-        app.write(|store, env| {
+        let new = app.write(|store, env| {
             let session = req.session.as_deref();
             store.join(&addr, epic.as_deref(), session, &channels, env.now)
         })?;
         Ok(Joined {
             addr: addr.to_string(),
             channels: channels.iter().map(Channel::to_string).collect(),
+            new,
         })
     })
     .await
@@ -259,14 +261,20 @@ async fn ack(State(app): State<Arc<App>>, Json(req): Json<AckRequest>) -> Reply<
     .await
 }
 
+async fn hold(State(app): State<Arc<App>>, Json(req): Json<AckRequest>) -> Reply<OnHold> {
+    reply(&app, move |app| {
+        let addr = app.addr(&req.addr)?;
+        app.touch(&addr.to_string())?;
+        app.write(|store, env| store.hold(&addr, req.id, req.next, env))
+    })
+    .await
+}
+
 async fn answer(State(app): State<Arc<App>>, Json(req): Json<AnswerRequest>) -> Reply<Closed> {
     reply(&app, move |app| {
         let from = app.addr(&req.from)?;
         app.touch(&from.to_string())?;
-        app.write(|store, env| {
-            let reference = req.reference.as_deref();
-            store.answer(&from, req.id, &req.body, reference, req.next, env)
-        })
+        app.write(|store, env| store.answer(&from, &req, env))
     })
     .await
 }
@@ -275,7 +283,7 @@ async fn send(State(app): State<Arc<App>>, Json(mut req): Json<SendRequest>) -> 
     reply(&app, move |app| {
         let channel = app.channel(&req.channel)?;
         req.from = app.addr(&req.from)?.to_string();
-        if let Some(to) = &mut req.to {
+        for to in &mut req.to {
             *to = app.addr(to)?.to_string();
         }
         app.touch(&req.from)?;
@@ -364,6 +372,9 @@ async fn log(
         for name in [&mut req.card, &mut req.epic].into_iter().flatten() {
             *name = app.scoped(name)?;
         }
+        if let Some(resource) = &mut req.resource {
+            *resource = app.resource(resource)?;
+        }
         app.read(|store, _| store.log(&req))
     })
     .await
@@ -388,10 +399,10 @@ async fn acquire(State(app): State<Arc<App>>, Json(req): Json<AcquireRequest>) -
         wait,
         ..
     } = req;
-    let holder = blocking(&app, move |app| {
+    let (resource, holder) = blocking(&app, move |app| {
         let holder = app.addr(&holder)?.to_string();
         app.touch(&holder)?;
-        Ok(holder)
+        Ok((app.resource(&resource)?, holder))
     })
     .await?;
     // Ожидание открыто раньше постановки в очередь: выдача между ними не уйдёт во входящие.
@@ -424,18 +435,20 @@ async fn acquire(State(app): State<Arc<App>>, Json(req): Json<AcquireRequest>) -
 async fn renew(State(app): State<Arc<App>>, Json(req): Json<LockRequest>) -> Reply<LockStatus> {
     reply(&app, move |app| {
         let lease = lease(req.lease_ms)?;
+        let resource = app.resource(&req.resource)?;
         let holder = app.addr(&req.holder)?.to_string();
         app.touch(&holder)?;
-        app.write(|store, env| store.renew(&req.resource, &holder, lease, env))
+        app.write(|store, env| store.renew(&resource, &holder, lease, env))
     })
     .await
 }
 
 async fn release(State(app): State<Arc<App>>, Json(req): Json<LockRequest>) -> Reply<LockStatus> {
     reply(&app, move |app| {
+        let resource = app.resource(&req.resource)?;
         let holder = app.addr(&req.holder)?.to_string();
         app.touch(&holder)?;
-        app.write(|store, env| store.release(&req.resource, &holder, env))
+        app.write(|store, env| store.release(&resource, &holder, env))
     })
     .await
 }
@@ -445,7 +458,8 @@ async fn lock_status(
     Json(req): Json<ResourceRequest>,
 ) -> Reply<LockStatus> {
     reply(&app, move |app| {
-        app.read(|store, _| store.lock_status(&req.resource))
+        let resource = app.resource(&req.resource)?;
+        app.read(|store, _| store.lock_status(&resource))
     })
     .await
 }

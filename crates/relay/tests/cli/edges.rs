@@ -633,3 +633,218 @@ fn holder_sees_that_the_lock_was_already_his() {
     assert!(acquire().starts_with("выдана: "));
     assert!(acquire().starts_with("уже выдана тебе: "));
 }
+
+fn decide(w: &World, cards: &[&str], body: &str) -> serde_json::Value {
+    let mut args = vec!["decision", "--from", ORCH, "--channel", "epic:1/X"];
+    args.extend(["--scope", "epic", "--body", body, "--cards"]);
+    args.extend(cards);
+    w.json(&args)
+}
+
+#[test]
+fn board_lock_is_one_under_every_name_of_the_board() {
+    let w = World::epic_x();
+    w.ok(&["lock", "acquire", "board:b/merge-train", "--holder", A1]);
+    for name in ["board:1/merge-train", &format!("board:{TITLE}/merge-train")] {
+        let second = w.relay(&["lock", "acquire", name, "--holder", A2]);
+        assert_eq!(second.status.code(), Some(2), "{name}");
+        assert_eq!(w.json(&["lock", "status", name])["holder"], A1);
+        let log = w.json(&["log", "--resource", name]);
+        assert_eq!(log[0]["subject"], "взята: board:1/merge-train");
+    }
+    w.ok(&["lock", "renew", "board:1/merge-train", "--holder", A1]);
+    w.ok(&["lock", "release", "board:1/merge-train", "--holder", A1]);
+    let status = w.json(&["lock", "status", "board:b/merge-train"]);
+    assert_eq!(status["holder"], A2);
+    let unknown = ["lock", "acquire", "board:nope/x", "--holder", A1];
+    assert_eq!(w.fails_code(&unknown), 2);
+    assert_eq!(w.fails(&["lock", "status", "board:1"]).0, 1);
+}
+
+#[test]
+fn late_agent_gets_the_decisions_about_its_card_once() {
+    let w = World::new();
+    w.ok(&["channel", "open", "epic:b/X"]);
+    w.ok(&["join", ORCH, "--role", "orch"]);
+    let about_both = decide(&w, &["c-1", "c-2"], "D1: A");
+    assert_eq!(about_both["recipients"], json!([]));
+    decide(&w, &["c-2"], "только c-2");
+    let withdrawn = decide(&w, &["c-1"], "передумали")["id"].to_string();
+    w.ok(&["cancel", &withdrawn, "--from", ORCH]);
+    assert_eq!(w.fails(&["cancel", &withdrawn, "--from", ORCH]).0, 2);
+    assert!(w.json(&["show", &withdrawn])["cancelled_at"].is_string());
+
+    let joined = w.json(&["join", A1, "--role", "agent"]);
+    assert_eq!(joined["new"], 1);
+    let id = about_both["id"].as_i64().unwrap();
+    assert_eq!(w.next_id(A1), id);
+    w.ok(&["ack", A1, &id.to_string()]);
+    assert_eq!(w.json(&["join", A1, "--role", "agent"])["new"], 0);
+
+    // Пропущенное между уходом и возвращением тоже приходит.
+    w.ok(&["leave", A1]);
+    let missed = decide(&w, &["c-1"], "D2: B")["id"].as_i64().unwrap();
+    w.ok(&["join", A1, "--role", "agent"]);
+    assert_eq!(w.next_id(A1), missed);
+}
+
+#[test]
+fn late_agent_gets_board_decisions_but_not_from_a_closed_channel() {
+    let w = World::epic_x();
+    w.ok(&["leave", A1]);
+    w.ok(&["channel", "open", "epic:b/Y"]);
+    w.ok(&["join", A1, "--role", "agent", "--channel", "epic:b/Y"]);
+    w.ok(&["leave", A1]);
+    let publish = |channel: &str, scope: &str| {
+        let mut args = vec!["decision", "--from", ORCH, "--channel", channel];
+        args.extend(["--scope", scope, "--body", "D", "--cards", "c-1"]);
+        w.json(&args)["id"].as_i64().unwrap()
+    };
+    publish("epic:1/Y", "epic");
+    let whole_board = publish("board:1", "board");
+    w.ok(&["channel", "close", "epic:1/Y"]);
+    assert_eq!(w.json(&["join", A1, "--role", "agent"])["new"], 1);
+    assert_eq!(w.next_id(A1), whole_board);
+}
+
+#[test]
+fn publication_names_unread_events_of_its_recipients() {
+    let w = World::epic_x();
+    let report = w.send(A1, "report", "готово", &["--blocking"]);
+    w.send(A2, "report", "другая карточка", &[]);
+    let decision = decide(&w, &["c-1"], "D14: A");
+    let expected = json!([{ "id": report, "kind": "report", "from": A1 }]);
+    assert_eq!(decision["crossed"], expected);
+    let got = w.next(ORCH);
+    assert_eq!(got["id"], report);
+    assert_eq!(got["decisions_after"], json!([decision["id"]]));
+
+    let text = report.to_string();
+    w.ok(&["answer", &text, "--from", ORCH, "--body", "учти D14"]);
+    assert_eq!(w.next(A1)["kind"], "decision");
+    let fresh = w.send(A1, "report", "с D14", &["--blocking"]);
+    let second = w.next(ORCH);
+    let second = if second["id"] == fresh {
+        second
+    } else {
+        let other = second["id"].to_string();
+        w.json(&["answer", &other, "--from", ORCH, "--body", "ок", "--next"])
+    };
+    assert_eq!(second["id"], fresh);
+    assert_eq!(second["decisions_after"], json!(null));
+}
+
+#[test]
+fn ref_changed_after_sending_is_reported() {
+    let w = World::epic_x();
+    let file = w.path("report.md");
+    std::fs::write(&file, "раз").unwrap();
+    let id = w
+        .send(A1, "report", "r", &["--ref", "report.md"])
+        .to_string();
+    assert_eq!(w.json(&["show", &id])["ref_state"], json!(null));
+    std::fs::write(&file, "два").unwrap();
+    assert_eq!(w.json(&["show", &id])["ref_state"], "changed");
+    let shown = w.ok(&["next", ORCH]);
+    assert!(shown.contains("файл изменён после отправки"), "{shown}");
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(w.json(&["show", &id])["ref_state"], "missing");
+}
+
+#[test]
+fn held_item_does_not_block_the_queue() {
+    let w = World::epic_x();
+    let first = w.send(A1, "question", "к пользователю", &["--blocking"]);
+    let second = w.send(A2, "question", "к оркестратору", &["--blocking"]);
+    assert_eq!(w.next_id(ORCH), first);
+    let (id, other) = (first.to_string(), second.to_string());
+    let next = w.json(&["hold", ORCH, &id, "--next"]);
+    assert_eq!(next["id"], second);
+    assert_eq!(next["held"], json!([first]));
+    assert_eq!(w.fails(&["hold", ORCH, &id]).0, 2, "уже отложено");
+    let refused = w.fails(&["next", ORCH]);
+    assert_eq!(refused.1["open"], second, "открытый по-прежнему один");
+
+    // Новая сессия на том же адресе.
+    w.ok(&["join", ORCH, "--role", "orch", "--session", "t2"]);
+    let who = w.json(&["who", "--channel", "epic:1/X"]);
+    let orch = who.as_array().unwrap().iter().find(|p| p["addr"] == ORCH);
+    assert_eq!(orch.unwrap()["held"], json!([first]));
+
+    w.ok(&["answer", &other, "--from", ORCH, "--body", "сам"]);
+    w.pass(MIN * 31);
+    let waits = format!("{A1} ждёт ответа");
+    let notices = w.notices();
+    assert!(notices.iter().any(|n| n.contains(&waits)), "{notices:?}");
+    w.ok(&["answer", &id, "--from", ORCH, "--body", "пользователь: A"]);
+    assert_eq!(w.next(A1)["reply_to"], first);
+    assert_eq!(w.next(ORCH)["held"], json!(null));
+}
+
+#[test]
+fn only_items_that_need_an_answer_are_held() {
+    let w = World::epic_x();
+    let notice = w.send(A1, "notice", "n", &[]).to_string();
+    assert_eq!(w.fails(&["hold", ORCH, &notice]).0, 2, "ещё new");
+    w.next(ORCH);
+    assert_eq!(w.fails(&["hold", ORCH, &notice]).0, 2, "notice — ack");
+}
+
+#[test]
+fn next_names_agents_that_left_without_waking_the_orchestrator() {
+    let w = World::epic_x();
+    w.next(ORCH);
+    let mut wait = w.wait(&[ORCH]);
+    w.ok(&["leave", A1]);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(wait.is_running(), "leave не будит");
+    assert_eq!(w.next(ORCH)["left"], json!([A1]));
+    assert_eq!(w.next(ORCH)["left"], json!(null), "один раз");
+}
+
+#[test]
+fn second_session_of_the_holder_is_warned() {
+    let w = World::epic_x();
+    let join =
+        |session: &str| w.ok(&["join", "train:1/4", "--role", "train", "--session", session]);
+    let acquire = ["lock", "acquire", "board:1/merge-train", "--holder"];
+    let acquire = [&acquire[..], &["train:1/4"]].concat();
+    join("t1");
+    assert_eq!(w.json(&acquire)["other_session"], json!(null));
+    assert_eq!(
+        w.json(&acquire)["other_session"],
+        json!(null),
+        "та же сессия"
+    );
+    join("t2");
+    let second = w.json(&acquire);
+    assert_eq!(second["granted"], true, "перезапуск не теряет блокировку");
+    assert_eq!(second["other_session"], "t1");
+    let shown = w.ok(&acquire);
+    assert!(shown.contains("другая сессия, t1"), "{shown}");
+}
+
+#[test]
+fn one_message_goes_to_several_named_recipients() {
+    let w = World::epic_x();
+    w.ok(&["join", "train:1/1", "--role", "train"]);
+    let id = w.send(ORCH, "question", "кто?", &["--to", A1, A2, A1]);
+    let shown = w.json(&["show", &id.to_string()]);
+    assert_eq!(shown["to"], format!("{A1}, {A2}"));
+    assert_eq!(w.queue("train:1/1"), []);
+    assert_eq!(w.next_id(A1), id);
+    assert_eq!(w.next_id(A2), id);
+    w.ok(&["answer", &id.to_string(), "--from", A1, "--body", "я"]);
+    assert_eq!(w.state(id, A2), "done");
+
+    // Неизвестный адресат отменяет всю отправку.
+    let mut args = vec!["send", "--from", ORCH, "--channel", "epic:1/X"];
+    args.extend(["--kind", "notice", "--subject", "n", "--to", A1]);
+    args.extend(["--to", "agent:1/free"]);
+    assert_eq!(w.fails(&args).0, 1);
+    assert_eq!(
+        w.queue(A1),
+        [(id, "done".to_owned())],
+        "только прежний вопрос"
+    );
+}

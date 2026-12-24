@@ -1,8 +1,8 @@
 //! Публикация и очередь входящих (SPEC § 3.2, § 4.2).
 
 use relay_core::api::{
-    ApiError, BODY_LIMIT, Closed, DecisionRequest, ErrorKind, Holds, Item, Kind, Next, Published,
-    Queue, Scope, SendRequest, Stale, Waited,
+    AnswerRequest, ApiError, BODY_LIMIT, Closed, Crossed, DecisionRequest, ErrorKind, Event, Holds,
+    Item, Kind, Next, OnHold, Published, Queue, Scope, SendRequest, Stale, Waited,
 };
 use relay_core::{Addr, Channel, Role};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -142,13 +142,19 @@ impl Store {
             return bad_request(format!("--blocking: на {} не отвечают", req.kind));
         }
         check_text(&req.subject, &req.body)?;
-        let to = match (channel, &req.to) {
-            (Channel::Direct(addr), None) => Some(addr.to_string()),
-            (Channel::Direct(addr), Some(to)) if *to != addr.to_string() => {
-                return bad_request(format!("--to {to} не совпадает с каналом {channel}"));
+        let mut to: Vec<String> = Vec::new();
+        for addr in &req.to {
+            if !to.contains(addr) {
+                to.push(addr.clone());
             }
-            (_, to) => to.clone(),
-        };
+        }
+        if let Channel::Direct(addr) = channel {
+            let addr = addr.to_string();
+            if let Some(other) = to.iter().find(|to| **to != addr) {
+                return bad_request(format!("--to {other} не совпадает с каналом {channel}"));
+            }
+            to = vec![addr];
+        }
         let tx = self.conn.transaction()?;
         joined(&tx, &req.from)?;
         require_open(&tx, channel)?;
@@ -162,10 +168,15 @@ impl Store {
                 return not_found(format!("--reply-to: события #{id} нет"));
             }
         }
-        let recipients = match &to {
-            Some(to) => vec![member(&tx, to)?.addr],
-            None => audience(&tx, channel, &req.from, req.kind, &[])?,
+        let recipients = if to.is_empty() {
+            audience(&tx, channel, &req.from, req.kind, &[])?
+        } else {
+            to.iter()
+                .map(|addr| Ok(member(&tx, addr)?.addr))
+                .collect::<Result<_>>()?
         };
+        // Пробелов в адресе нет: список через запятую читается однозначно.
+        let to = (!to.is_empty()).then(|| to.join(", "));
         // Без получателя ответа не будет никогда: отправитель должен узнать об этом сейчас.
         if recipients.is_empty() && req.kind.needs_answer() {
             return reject(format!("в {channel} нет получателя для {}", req.kind));
@@ -183,13 +194,19 @@ impl Store {
             subject: &req.subject,
             body: &req.body,
             reference: req.reference.as_deref(),
+            ref_hash: req.ref_hash.as_deref(),
             reply_to: req.reply_to,
             blocking: req.blocking,
             resource: None,
         };
         let id = publish(&tx, now, &event, &recipients)?;
+        let crossed = crossed(&tx, &req.from, &recipients)?;
         tx.commit()?;
-        Ok(Published { id, recipients })
+        Ok(Published {
+            id,
+            recipients,
+            crossed,
+        })
     }
 
     pub fn decision(
@@ -232,13 +249,19 @@ impl Store {
             subject: &subject,
             body: &req.body,
             reference: None,
+            ref_hash: None,
             reply_to: None,
             blocking: false,
             resource: None,
         };
         let id = publish(&tx, now, &event, &recipients)?;
+        let crossed = crossed(&tx, &req.from, &recipients)?;
         tx.commit()?;
-        Ok(Published { id, recipients })
+        Ok(Published {
+            id,
+            recipients,
+            crossed,
+        })
     }
 
     pub fn next(&mut self, addr: &Addr, env: &Env<'_>) -> Result<Next> {
@@ -271,16 +294,31 @@ impl Store {
         })
     }
 
+    /// Отложить открытый элемент до ответа пользователя: `next` отдаёт следующие, `answer` на
+    /// отложенный работает как обычно.
+    pub fn hold(&mut self, addr: &Addr, id: i64, and_next: bool, env: &Env<'_>) -> Result<OnHold> {
+        let name = addr.to_string();
+        let tx = self.conn.transaction()?;
+        let item = open_item(&tx, &name, id)?;
+        if !item.kind.needs_answer() {
+            return reject(format!("#{id} ({}) ответа не ждёт: relay ack", item.kind));
+        }
+        let held = tx.execute(
+            "UPDATE deliveries SET held_at = ?1
+             WHERE event_id = ?2 AND recipient = ?3 AND held_at IS NULL",
+            params![env.now, id, name],
+        )?;
+        if held == 0 {
+            return reject(format!("#{id} уже отложено"));
+        }
+        let next = and_next.then(|| take_next(&tx, addr, env)).transpose()?;
+        tx.commit()?;
+        Ok(OnHold { held: id, next })
+    }
+
     /// Ответ уходит автору и в закрытый канал: иначе открытый элемент нечем закрыть.
-    pub fn answer(
-        &mut self,
-        addr: &Addr,
-        id: i64,
-        body: &str,
-        reference: Option<&str>,
-        and_next: bool,
-        env: &Env<'_>,
-    ) -> Result<Closed> {
+    pub fn answer(&mut self, addr: &Addr, req: &AnswerRequest, env: &Env<'_>) -> Result<Closed> {
+        let (id, body) = (req.id, req.body.as_str());
         let from = addr.to_string();
         let tx = self.conn.transaction()?;
         let item = open_item(&tx, &from, id)?;
@@ -315,13 +353,14 @@ impl Store {
             scope: None,
             subject: &subject,
             body,
-            reference,
+            reference: req.reference.as_deref(),
+            ref_hash: req.ref_hash.as_deref(),
             reply_to: Some(id),
             blocking: false,
             resource: None,
         };
         let answer = publish(&tx, env.now, &event, std::slice::from_ref(&item.from))?;
-        let next = and_next.then(|| take_next(&tx, addr, env)).transpose()?;
+        let next = req.next.then(|| take_next(&tx, addr, env)).transpose()?;
         tx.commit()?;
         Ok(Closed {
             closed: id,
@@ -331,14 +370,18 @@ impl Store {
     }
 
     /// Отправитель отзывает событие; число получателей, у которых оно было не закрыто.
+    /// Решение отзывается и без них: иначе его получит агент, который войдёт позже.
     pub fn cancel(&mut self, id: i64, from: &str, now: i64) -> Result<usize> {
         let tx = self.conn.transaction()?;
-        let author: Option<String> = tx
-            .query_row("SELECT from_addr FROM events WHERE id = ?1", [id], |r| {
-                r.get(0)
-            })
+        let found: Option<(String, bool)> = tx
+            .query_row(
+                "SELECT from_addr, kind = 'decision' AND cancelled_at IS NULL
+                 FROM events WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .optional()?;
-        let Some(author) = author else {
+        let Some((author, standing_decision)) = found else {
             return not_found(format!("события #{id} нет"));
         };
         if author != from {
@@ -349,9 +392,13 @@ impl Store {
              WHERE event_id = ?2 AND state IN ('new', 'taken')",
             params![now, id],
         )?;
-        if cancelled == 0 {
+        if cancelled == 0 && !standing_decision {
             return reject(format!("#{id}: незакрытых входящих нет, отзывать нечего"));
         }
+        tx.execute(
+            "UPDATE events SET cancelled_at = ?1 WHERE id = ?2",
+            params![now, id],
+        )?;
         tx.commit()?;
         Ok(cancelled)
     }
@@ -381,7 +428,79 @@ impl Store {
     }
 }
 
-fn count_new(conn: &Connection, addr: &str) -> Result<i64> {
+/// Незакрытые события, которые получатели прислали отправителю: он пишет им, не зная о них.
+fn crossed(conn: &Connection, sender: &str, recipients: &[String]) -> Result<Vec<Crossed>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT e.id, e.kind FROM deliveries d JOIN events e ON e.id = d.event_id
+         WHERE d.recipient = ?1 AND d.state IN ('new', 'taken') AND e.from_addr = ?2
+         ORDER BY e.id",
+    )?;
+    let mut out = Vec::new();
+    for from in recipients {
+        let rows = stmt.query_map([sender, from], |r| {
+            Ok(Crossed {
+                id: r.get(0)?,
+                kind: parsed(r, 1)?,
+                from: from.clone(),
+            })
+        })?;
+        for row in rows {
+            out.push(row?);
+        }
+    }
+    Ok(out)
+}
+
+/// Отложенные элементы адреса.
+pub(super) fn held(conn: &Connection, addr: &str) -> Result<Vec<i64>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT event_id FROM deliveries
+         WHERE recipient = ?1 AND state = 'taken' AND held_at IS NOT NULL ORDER BY event_id",
+    )?;
+    let rows = stmt.query_map([addr], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Решения, которые автор отчёта получил после его отправки: отчёт их не учитывает.
+fn decisions_after(conn: &Connection, report: &Event) -> Result<Vec<i64>> {
+    if report.kind != Kind::Report {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT e.id FROM deliveries d JOIN events e ON e.id = d.event_id
+         WHERE d.recipient = ?1 AND d.state <> 'cancelled' AND e.kind = 'decision' AND e.id > ?2
+         ORDER BY e.id",
+    )?;
+    let rows = stmt.query_map(params![report.from, report.id], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Агенты каналов оркестратора, вышедшие после его предыдущего `next`; отметка сдвигается.
+fn just_left(tx: &Transaction<'_>, addr: &Addr, now: i64) -> Result<Vec<String>> {
+    if addr.role != Role::Orch {
+        return Ok(Vec::new());
+    }
+    let name = addr.to_string();
+    let left = tx
+        .prepare_cached(
+            "SELECT p.addr FROM participants p
+             WHERE p.role = 'agent' AND p.state = 'left'
+               AND p.left_at >= (SELECT coalesce(next_at, 0) FROM participants WHERE addr = ?1)
+               AND p.addr IN (
+                 SELECT m.addr FROM members mine JOIN members m ON m.channel = mine.channel
+                 WHERE mine.addr = ?1)
+             ORDER BY p.addr",
+        )?
+        .query_map([&name], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    tx.execute(
+        "UPDATE participants SET next_at = ?1 WHERE addr = ?2",
+        params![now, name],
+    )?;
+    Ok(left)
+}
+
+pub(super) fn count_new(conn: &Connection, addr: &str) -> Result<i64> {
     Ok(conn
         .prepare_cached("SELECT count(*) FROM deliveries WHERE recipient = ?1 AND state = 'new'")?
         .query_row([addr], |r| r.get(0))?)
@@ -408,7 +527,8 @@ fn take_next(tx: &Transaction<'_>, addr: &Addr, env: &Env<'_>) -> Result<Next> {
     let name = addr.to_string();
     let open: Option<i64> = tx
         .query_row(
-            "SELECT event_id FROM deliveries WHERE recipient = ?1 AND state = 'taken'",
+            "SELECT event_id FROM deliveries
+             WHERE recipient = ?1 AND state = 'taken' AND held_at IS NULL",
             [&name],
             |r| r.get(0),
         )
@@ -430,9 +550,11 @@ fn take_next(tx: &Transaction<'_>, addr: &Addr, env: &Env<'_>) -> Result<Next> {
                 params![env.now, id, name],
             )?;
             let sql = format!("SELECT {} FROM events e WHERE e.id = ?1", event_columns());
+            let event = tx.query_row(&sql, [id], event_row)?;
             Some(Item {
-                event: tx.query_row(&sql, [id], event_row)?,
                 waited: (env.now - created_at).max(0) / 1000,
+                decisions_after: decisions_after(tx, &event)?,
+                event,
             })
         }
     };
@@ -442,7 +564,9 @@ fn take_next(tx: &Transaction<'_>, addr: &Addr, env: &Env<'_>) -> Result<Next> {
         queue: Queue {
             new: count_new(tx, &name)?,
         },
+        held: held(tx, &name)?,
         stale: stale(tx, addr, env)?,
+        left: just_left(tx, addr, env.now)?,
     })
 }
 
